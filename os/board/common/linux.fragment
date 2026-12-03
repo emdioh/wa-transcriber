@@ -3,7 +3,15 @@
 # supported USB WiFi dongles and board watchdogs without userspace module loading.
 # CONFIG_FW_LOADER=y lets the kernel load blobs directly from /lib/firmware on
 # the read-only rootfs via request_firmware.
+# sunxi_defconfig explicitly disables WIRELESS and WLAN, so enable both
+# umbrellas and the vendor menus here or Kconfig drops every WiFi driver
+# on the Cubieboard.
 CONFIG_FW_LOADER=y
+CONFIG_WIRELESS=y
+CONFIG_WLAN=y
+CONFIG_WLAN_VENDOR_RALINK=y
+CONFIG_WLAN_VENDOR_MEDIATEK=y
+CONFIG_WLAN_VENDOR_REALTEK=y
 CONFIG_CFG80211=y
 CONFIG_MAC80211=y
 CONFIG_RFKILL=y
@@ -29,4 +37,16 @@ CONFIG_RTL8XXXU=y
 # Watchdogs: Raspberry Pi (bcm2835), BeagleBone Black (omap) and Cubieboard (sunxi).
 CONFIG_BCM2835_WDT=y
 CONFIG_OMAP_WDT=y
-CONFIG_SUNXI_WDT=y
+CONFIG_SUNXI_WATCHDOG=y
+
+# HDMI framebuffer console (console=tty1) and USB CDC-ACM gadget console
+# (console=usb). sunxi_defconfig omits CONFIG_FB, which silently drops
+# FB_SIMPLE, DRM_FBDEV_EMULATION and FRAMEBUFFER_CONSOLE and leaves HDMI
+# frozen on U-Boot's "Starting kernel ..."; it also omits USB_CONFIGFS_ACM.
+CONFIG_FB=y
+CONFIG_FB_SIMPLE=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_CONFIGFS_FS=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y

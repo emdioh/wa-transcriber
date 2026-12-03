@@ -202,6 +202,11 @@ done
 # so the kernel requires neither kmod/modprobe nor mdev.
 for cfg in \
 	CONFIG_FW_LOADER=y \
+	CONFIG_WIRELESS=y \
+	CONFIG_WLAN=y \
+	CONFIG_WLAN_VENDOR_RALINK=y \
+	CONFIG_WLAN_VENDOR_MEDIATEK=y \
+	CONFIG_WLAN_VENDOR_REALTEK=y \
 	CONFIG_CFG80211=y \
 	CONFIG_MAC80211=y \
 	CONFIG_RFKILL=y \
@@ -215,7 +220,14 @@ for cfg in \
 	CONFIG_RTL8XXXU=y \
 	CONFIG_BCM2835_WDT=y \
 	CONFIG_OMAP_WDT=y \
-	CONFIG_SUNXI_WDT=y; do
+	CONFIG_SUNXI_WATCHDOG=y \
+	CONFIG_FB=y \
+	CONFIG_FB_SIMPLE=y \
+	CONFIG_DRM_FBDEV_EMULATION=y \
+	CONFIG_FRAMEBUFFER_CONSOLE=y \
+	CONFIG_CONFIGFS_FS=y \
+	CONFIG_USB_CONFIGFS=y \
+	CONFIG_USB_CONFIGFS_ACM=y; do
 	grep -q "^${cfg}\$" "$FRAG" ||
 		fail "board/common/linux.fragment must enable $cfg"
 done
