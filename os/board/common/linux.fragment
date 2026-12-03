@@ -1,9 +1,17 @@
 # WiFi and watchdog drivers used by the network manager (M5).
 # Built as modules: mdev loads them from /etc/init.d/S90watchdog and the
 # WiFi driver is loaded on demand by the USB bus.
+# sunxi_defconfig explicitly disables WIRELESS and WLAN, so enable both
+# umbrellas and the vendor menus here or Kconfig drops every WiFi driver
+# on the Cubieboard.
+CONFIG_WIRELESS=y
+CONFIG_WLAN=y
+CONFIG_WLAN_VENDOR_RALINK=y
+CONFIG_WLAN_VENDOR_MEDIATEK=y
+CONFIG_WLAN_VENDOR_REALTEK=y
 CONFIG_CFG80211=m
 CONFIG_MAC80211=m
-CONFIG_RFkill=y
+CONFIG_RFKILL=y
 
 # Ralink RT5370 (common cheap dongle) and MediaTek MT7612U. Neither is AP
 # capable out of the box without a firmware file: mt76x2u asks for
@@ -26,4 +34,16 @@ CONFIG_RTL8XXXU=m
 # Watchdogs: Raspberry Pi (bcm2835), BeagleBone Black (omap) and Cubieboard (sunxi).
 CONFIG_BCM2835_WDT=m
 CONFIG_OMAP_WDT=m
-CONFIG_SUNXI_WDT=m
+CONFIG_SUNXI_WATCHDOG=m
+
+# HDMI framebuffer console (console=tty1) and USB CDC-ACM gadget console
+# (console=usb). sunxi_defconfig omits CONFIG_FB, which silently drops
+# FB_SIMPLE, DRM_FBDEV_EMULATION and FRAMEBUFFER_CONSOLE and leaves HDMI
+# frozen on U-Boot's "Starting kernel ..."; it also omits USB_CONFIGFS_ACM.
+CONFIG_FB=y
+CONFIG_FB_SIMPLE=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_CONFIGFS_FS=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y

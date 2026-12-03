@@ -294,8 +294,24 @@ for tty in ttyS0 ttyAMA0 ttyGS0 tty1; do
 	grep -q "$tty" "$OVL/etc/init.d/S02console" ||
 		fail "S02console does not handle $tty"
 done
-grep -q '^CONFIG_SUNXI_WDT=m$' "$HERE/board/common/linux.fragment" ||
-	fail "board/common/linux.fragment does not enable CONFIG_SUNXI_WDT=m"
+for cfg in \
+	CONFIG_WIRELESS=y \
+	CONFIG_WLAN=y \
+	CONFIG_WLAN_VENDOR_RALINK=y \
+	CONFIG_WLAN_VENDOR_MEDIATEK=y \
+	CONFIG_WLAN_VENDOR_REALTEK=y \
+	CONFIG_RFKILL=y \
+	CONFIG_SUNXI_WATCHDOG=m \
+	CONFIG_FB=y \
+	CONFIG_FB_SIMPLE=y \
+	CONFIG_DRM_FBDEV_EMULATION=y \
+	CONFIG_FRAMEBUFFER_CONSOLE=y \
+	CONFIG_CONFIGFS_FS=y \
+	CONFIG_USB_CONFIGFS=y \
+	CONFIG_USB_CONFIGFS_ACM=y; do
+	grep -q "^${cfg}\$" "$HERE/board/common/linux.fragment" ||
+		fail "board/common/linux.fragment does not enable $cfg"
+done
 grep -q 'sunxi_wdt' "$OVL/etc/init.d/S90watchdog" ||
 	fail "S90watchdog does not try sunxi_wdt"
 ok "rootfs overlay"
