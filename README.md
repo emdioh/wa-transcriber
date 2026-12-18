@@ -86,13 +86,15 @@ people use to reach this UI", stored as top-level `public_url` in
 
 ## Flashing an SD card
 
-Images for the Raspberry Pi 2 and the BeagleBone Black are built with
-Buildroot ([os/README.md](os/README.md)):
+Images for the Raspberry Pi 1, Raspberry Pi 2, BeagleBone Black and
+Cubieboard 1 are built with Buildroot ([os/README.md](os/README.md)):
 
 ```bash
 make -C os check          # validates the build tree, a few seconds
+make -C os rpi1           # os/_output/rpi1/images/sdcard.img
 make -C os rpi2           # os/_output/rpi2/images/sdcard.img
 make -C os bbb            # os/_output/bbb/images/sdcard.img
+make -C os cubie          # os/_output/cubie/images/sdcard.img
 sudo dd if=os/_output/rpi2/images/sdcard.img of=/dev/sdX bs=4M conv=fsync status=progress
 ```
 
@@ -108,6 +110,48 @@ home WiFi. The root filesystem is read-only and `/data` is created on first
 boot, so power cuts are safe. Reflashing erases `/data`: back up
 `session.db*` and `config.json` first (without the session you must pair
 again).
+
+## Updates
+
+The Buildroot board images (Raspberry Pi 1, Raspberry Pi 2, BeagleBone Black
+and Cubieboard 1) update themselves from the web UI's **System** page, using
+GitHub releases with no account or token:
+
+- **Software** (binary updates): checks the release manifest, downloads the
+  static binary into `/data/bin`, verifies its size, SHA-256 and ELF header,
+  and restarts into it. Automatic daily checks and unattended installs can be
+  toggled on the same card (never while the setup access point is running or
+  a voice note is queued/transcribing); manual rollback restores the previous
+  binary along with the pre-update settings and WhatsApp session snapshot.
+- **System image** (A/B OS image updates): uses the same manifest for the
+  board's image (`rpi1`, `rpi2`, `beagle`, `cubie`), writes it to the
+  *inactive* root slot, reads it back to verify SHA-256, switches the boot
+  file and reboots. `/data` (settings, WhatsApp session, saved WiFi
+  networks) is untouched, so the device stays paired and rolling back to the
+  other slot loses no messages. When an automatic check sees both, it prefers
+  the board image (one download, one reboot).
+- **Retention and rollback**: `/data/bin` only ever keeps current + previous
+  (+ a staged next download) and prunes older files automatically; OS updates
+  keep the two A/B root slots. A new binary or switched root slot must stay
+  up for 60 s to confirm; after **3 unconfirmed starts** the device
+  automatically rolls back to the previous binary or slot.
+
+Every release manifest must be signed with the offline Ed25519 key or devices
+refuse it (CI publishes only the unsigned `manifest.json`; the public key
+compiled into the binary lives in
+[release/update-pubkey.txt](release/update-pubkey.txt)):
+
+```bash
+make sign-manifest VERSION=v0.2.0 KEY=$HOME/wat-update.key
+```
+
+See [docs/image-release.md](docs/image-release.md) for the full release and
+board-image publishing procedure.
+
+The update directory (`-update-dir /data/bin`, `-bootstrap`) and A/B slots
+(`-image-update /data`, `/etc/wat/image.json`) are wired only in the
+Buildroot board images — Docker containers and local dev builds do not enable
+them and are unaffected.
 
 ## Network
 
