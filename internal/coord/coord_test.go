@@ -24,6 +24,8 @@ type clock struct {
 	now    time.Time
 	auto   bool
 	timers []timer
+	armed  int
+	notify chan struct{} // closed and replaced whenever a timer is armed
 }
 
 type timer struct {
@@ -32,7 +34,11 @@ type timer struct {
 }
 
 func newClock(auto bool) *clock {
-	return &clock{auto: auto, now: time.Unix(1700000000, 0)}
+	return &clock{
+		auto:   auto,
+		now:    time.Unix(1700000000, 0),
+		notify: make(chan struct{}),
+	}
 }
 
 func (c *clock) Now() time.Time {
@@ -52,6 +58,9 @@ func (c *clock) After(d time.Duration) <-chan time.Time {
 		return ch
 	}
 	c.timers = append(c.timers, timer{ch: ch, at: c.now.Add(d)})
+	c.armed++
+	close(c.notify)
+	c.notify = make(chan struct{})
 	c.mu.Unlock()
 	return ch
 }
@@ -80,10 +89,25 @@ func (c *clock) fire() {
 	}
 }
 
-func (c *clock) pending() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.timers)
+// waitArmed blocks until at least n timers have been registered via After.
+func (c *clock) waitArmed(t *testing.T, n int) {
+	t.Helper()
+	timeout := time.NewTimer(2 * time.Second)
+	defer timeout.Stop()
+	for {
+		c.mu.Lock()
+		armed := c.armed
+		ch := c.notify
+		c.mu.Unlock()
+		if armed >= n {
+			return
+		}
+		select {
+		case <-ch:
+		case <-timeout.C:
+			t.Fatalf("timers armed: %d, want >= %d", armed, n)
+		}
+	}
 }
 
 type fakeSignals struct {
@@ -161,17 +185,6 @@ func TestOwnVoiceNoteSkipsDelay(t *testing.T) {
 	}
 }
 
-func waitPending(t *testing.T, clk *clock, n int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for clk.pending() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("timers armed: %d, want %d", clk.pending(), n)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 // lowerPeerFor returns a JID that wins the rank against self for voiceID.
 func lowerPeerFor(t *testing.T, voiceID string, self types.JID) types.JID {
 	t.Helper()
@@ -209,10 +222,12 @@ func TestPeerClaimDuringDelayStandsDown(t *testing.T) {
 	done := make(chan *Lease, 1)
 	go func() { done <- c.Acquire(ctxT(t), Voice{Chat: chat, ID: "V3", Sender: voice}) }()
 
-	waitPending(t, clk, 1) // our delay
-	c.ObserveClaim(chat, "V3", peer, time.Now())
-	clk.fire() // delay over: stood down, watchdog armed
-	waitPending(t, clk, 1)
+	clk.waitArmed(t, 1) // our delay
+	c.ObserveClaim(chat, "V3", peer, clk.Now())
+	clk.waitArmed(t, 2) // stood down immediately on peer claim; watchdog armed
+	if got := sig.claimed(); len(got) != 0 {
+		t.Fatalf("claimed before watchdog expired: %v", got)
+	}
 	clk.fire() // watchdog: the peer never posted
 
 	select {
@@ -267,9 +282,8 @@ func TestCrossingClaimsLowestRankWins(t *testing.T) {
 	done := make(chan *Lease, 1)
 	go func() { done <- c.Acquire(ctxT(t), Voice{Chat: chat, ID: "V5", Sender: voice}) }()
 
-	waitPending(t, clk, 1) // the watchdog: we stood down before claiming
+	clk.waitArmed(t, 1) // the watchdog: we stood down before claiming
 	c.ObserveTranscription(chat, "V5", winner)
-	clk.fire()
 
 	select {
 	case lease := <-done:
@@ -352,13 +366,10 @@ func TestObserveOnlyStandsDownOnPeerClaim(t *testing.T) {
 
 	done := make(chan *Lease, 1)
 	go func() { done <- c.Acquire(ctxT(t), Voice{Chat: chat, ID: "V10", Sender: voice}) }()
-	deadline := time.Now().Add(time.Second)
-	for clk.pending() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	c.ObserveClaim(chat, "V10", peer, time.Now())
+	clk.waitArmed(t, 1) // our delay
+	c.ObserveClaim(chat, "V10", peer, clk.Now())
+	clk.waitArmed(t, 2) // stood down on peer claim; watchdog armed
 	c.ObserveTranscription(chat, "V10", peer)
-	clk.fire()
 
 	select {
 	case lease := <-done:
@@ -376,7 +387,7 @@ func TestContextCancellationReturns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan *Lease, 1)
 	go func() { done <- c.Acquire(ctx, Voice{Chat: chat, ID: "V11", Sender: voice}) }()
-	time.Sleep(5 * time.Millisecond)
+	clk.waitArmed(t, 1) // blocked in delay wait
 	cancel()
 	select {
 	case lease := <-done:
