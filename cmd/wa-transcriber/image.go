@@ -196,7 +196,7 @@ func newImageService(req imageRequest, current, manifestURL string, key ed25519.
 		// An old image has no layout file: the card says "reflash once".
 		log.Info("imageupdate: the card will ask for a reflash", "err", err)
 	} else {
-		s.svc = &imageupdate.Service{Layout: l, Log: log, BootRW: bootRW(req)}
+		s.svc = &imageupdate.Service{Layout: l, Log: log, BootRW: bootRW(req), CurrentVersion: current}
 		if set, err := readImageSettings(req.Layout); err == nil && set.Board != "" {
 			s.board = set.Board
 		}
@@ -305,6 +305,9 @@ func (s *imageService) status() web.ImageStatus {
 		out.Slot = live.Slot
 		out.OtherSlot = live.OtherSlot
 		out.Bootable = live.Bootable
+		out.OtherPresent = live.OtherPresent
+		out.OtherVersion = live.OtherVersion
+		out.OtherLabel = live.OtherLabel
 		out.Switched = live.Switched
 		out.CanRollback = live.CanRollback
 		out.RollbackTo = live.RollbackTo

@@ -44,6 +44,9 @@ type SlotState struct {
 	Side string // "A" or "B"
 	// Size is the partition size in bytes, 0 when it could not be read.
 	Size int64
+	// Probe is what the ext4 superblock on this partition reports (zero when
+	// unreadable, short, or not ext4).
+	Probe SlotProbe
 }
 
 // Slots is what the running system knows about the two root slots.
@@ -113,7 +116,8 @@ func (l Layout) FindSlots() (Slots, error) {
 	for i, suffix := range l.Slots {
 		name := parent + suffix
 		side := string(rune('A' + i))
-		st := SlotState{Path: l.DevDir + name, Side: side, Size: partitionSize(l.DevDir + name)}
+		path := l.DevDir + name
+		st := SlotState{Path: path, Side: side, Size: partitionSize(path), Probe: ProbeSlot(path)}
 		out.Both[i] = st
 		if name == running {
 			out.Current = st

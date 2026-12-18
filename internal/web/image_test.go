@@ -149,6 +149,81 @@ func TestImageCardShowsSlotsAndImage(t *testing.T) {
 	}
 }
 
+func TestImageCardOtherSlotStates(t *testing.T) {
+	t.Run("probed image with unknown version", func(t *testing.T) {
+		u := newImageHarness(t, ImageStatus{
+			Enabled: true, Current: "v1.2.0", Ready: true,
+			Slot: "B", OtherSlot: "A",
+			Bootable: false, OtherPresent: true, OtherLabel: "wat-root-a",
+		})
+		_, _, body := u.get(u.c, "/system")
+		for _, want := range []string{"slot B", "slot A", "installed (version unknown)"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("card missing %q:\n%s", want, body)
+			}
+		}
+		for _, not := range []string{"no image installed", "holds a verified image", "Back to the previous image"} {
+			if strings.Contains(body, not) {
+				t.Fatalf("card unexpectedly contains %q:\n%s", not, body)
+			}
+		}
+	})
+
+	t.Run("recorded version takes precedence over unknown", func(t *testing.T) {
+		u := newImageHarness(t, ImageStatus{
+			Enabled: true, Current: "v1.2.0", Ready: true,
+			Slot: "B", OtherSlot: "A",
+			OtherPresent: true, OtherVersion: "v1.1.0", OtherLabel: "wat-root-a",
+			CanRollback: true, RollbackTo: "A",
+		})
+		_, _, body := u.get(u.c, "/system")
+		for _, want := range []string{"slot A", "installed", "<code>v1.1.0</code>", "Back to the previous image"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("card missing %q:\n%s", want, body)
+			}
+		}
+		for _, not := range []string{"no image installed", "version unknown"} {
+			if strings.Contains(body, not) {
+				t.Fatalf("card unexpectedly contains %q:\n%s", not, body)
+			}
+		}
+	})
+
+	t.Run("verified pending image with recorded version", func(t *testing.T) {
+		u := newImageHarness(t, ImageStatus{
+			Enabled: true, Current: "v1.1.0", Ready: true,
+			Slot: "A", OtherSlot: "B",
+			Bootable: true, OtherPresent: true, OtherVersion: "v1.2.0",
+			Switched: true,
+		})
+		_, _, body := u.get(u.c, "/system")
+		for _, want := range []string{"slot B", "holds a verified image", "<code>v1.2.0</code>"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("card missing %q:\n%s", want, body)
+			}
+		}
+		for _, not := range []string{"no image installed", "version unknown"} {
+			if strings.Contains(body, not) {
+				t.Fatalf("card unexpectedly contains %q:\n%s", not, body)
+			}
+		}
+	})
+
+	t.Run("verified pending image without version", func(t *testing.T) {
+		u := newImageHarness(t, ImageStatus{
+			Enabled: true, Current: "v1.1.0", Ready: true,
+			Slot: "A", OtherSlot: "B", Bootable: true,
+		})
+		_, _, body := u.get(u.c, "/system")
+		if !strings.Contains(body, "holds a verified image") {
+			t.Fatalf("card missing verified wording:\n%s", body)
+		}
+		if strings.Contains(body, "no image installed") {
+			t.Fatalf("card unexpectedly says no image installed:\n%s", body)
+		}
+	})
+}
+
 func TestImageCardReflashLineOnOldLayout(t *testing.T) {
 	u := newImageHarness(t, ImageStatus{
 		Enabled: true, Current: "v1.0.0",

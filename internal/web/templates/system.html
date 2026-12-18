@@ -71,7 +71,7 @@
   {{else}}
   <dl>
     <dt>Running</dt><dd>slot {{.Status.Slot}}{{with .Status.Current}} · <code>{{.}}</code>{{end}}</dd>
-    <dt>Other slot</dt><dd>slot {{.Status.OtherSlot}} · {{if .Status.Bootable}}holds a verified image{{else}}no image installed{{end}}</dd>
+    <dt>Other slot</dt><dd>slot {{.Status.OtherSlot}} · {{if .Status.Bootable}}holds a verified image{{with .Status.OtherVersion}} · <code>{{.}}</code>{{end}}{{else if .Status.OtherVersion}}installed · <code>{{.Status.OtherVersion}}</code>{{else if .Status.OtherPresent}}installed (version unknown){{else}}no image installed{{end}}</dd>
     <dt>Available</dt><dd>{{if .Status.Available}}{{.Status.Available}}{{with .Size}} · {{.}}{{end}}{{if .Status.NotesURL}} · <a href="{{.Status.NotesURL}}" target="_blank" rel="noopener">release notes</a>{{end}}{{else}}no image for this device found yet{{end}}</dd>
     {{if .Status.Switched}}<dt>Switched</dt><dd>the next start uses slot {{.Status.OtherSlot}}, waiting for the health check</dd>{{end}}
   </dl>

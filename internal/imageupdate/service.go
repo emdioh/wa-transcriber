@@ -51,6 +51,10 @@ type Service struct {
 	// BootRW enters a writable boot partition and returns the way out. nil
 	// means the caller mounted it rw already (a test, a dev machine).
 	BootRW func() (func() error, error)
+	// CurrentVersion is the version string of the running image, recorded on
+	// Previous when switching away from the running slot so the UI can name
+	// what is in the other slot after a switch. Optional.
+	CurrentVersion string
 
 	mu sync.Mutex
 }
@@ -181,6 +185,7 @@ func (s *Service) Install(ctx context.Context, src io.Reader, size int64, sum st
 	if err := SaveBoot(s.Layout.DataDir, st); err != nil {
 		return zero, err
 	}
+	target.Probe = ProbeSlot(target.Path)
 	s.log().Warn("imageupdate: image written and verified", "slot", target.Side, "device", target.Path,
 		"bytes", size, "sha256", sum)
 	return target, nil
@@ -243,8 +248,12 @@ func (s *Service) switchLocked(image string, verify bool) error {
 		st = &BootState{Schema: 1}
 	}
 	old := *st
+	prevImage := s.CurrentVersion
+	if prevImage == "" && old.Pending != nil && old.Pending.Side == slots.Current.Side {
+		prevImage = old.Pending.Image
+	}
 	st.Pending = &BootSlot{Side: slots.Other.Side, Path: slots.Other.Path, Image: image, SHA256: sum}
-	st.Previous = &BootSlot{Side: slots.Current.Side, Path: slots.Current.Path}
+	st.Previous = &BootSlot{Side: slots.Current.Side, Path: slots.Current.Path, Image: prevImage}
 	if err := SaveBoot(s.Layout.DataDir, st); err != nil {
 		return err
 	}
@@ -342,10 +351,18 @@ func (s *Service) Rollback() error {
 	// The slot being left is the one that will run after a second rollback:
 	// record it so the two buttons keep working in both directions.
 	going := st.Pending
-	st.Pending = &BootSlot{Side: slots.Other.Side, Path: slots.Other.Path}
-	st.Previous = &BootSlot{Side: slots.Current.Side, Path: slots.Current.Path}
+	prev := st.Previous
+	st.Pending = &BootSlot{Side: slots.Other.Side, Path: slots.Other.Path, Image: prev.Image}
+	prevImage := s.CurrentVersion
+	if going != nil && going.Side == slots.Current.Side && going.Image != "" {
+		prevImage = going.Image
+	}
+	st.Previous = &BootSlot{Side: slots.Current.Side, Path: slots.Current.Path, Image: prevImage}
 	if going != nil && going.Side == slots.Other.Side {
 		st.Pending.SHA256 = going.SHA256
+		if st.Pending.Image == "" {
+			st.Pending.Image = going.Image
+		}
 	}
 	if err := SaveBoot(s.Layout.DataDir, st); err != nil {
 		return err
@@ -413,9 +430,19 @@ type Status struct {
 	// Slot is the slot in use ("A"/"B"), empty when unknown.
 	Slot string
 	// OtherSlot is the inactive slot and Bootable says whether it holds a
-	// verified image (or is unknown).
+	// verified image written by Install.
 	OtherSlot string
 	Bootable  bool
+	// OtherPresent reports that the inactive slot holds an image: either
+	// recorded in image-boot.json or discovered by probing its ext4 superblock
+	// (a populated filesystem, not the empty placeholder mkimage.sh formats).
+	OtherPresent bool
+	// OtherVersion is the recorded version of the image in the inactive slot
+	// from image-boot.json, or empty when unknown.
+	OtherVersion string
+	// OtherLabel is the ext4 volume label probed from the inactive slot (e.g.
+	// "wat-root-a" or "wat-root-b"), empty when unreadable or not ext4.
+	OtherLabel string
 	// Switched is set when the boot file was moved and the new slot has not
 	// confirmed yet (a reboot is pending or in progress).
 	Switched bool
@@ -439,26 +466,33 @@ func (s *Service) Status() Status {
 	st.Ready = true
 	st.Slot = slots.Current.Side
 	st.OtherSlot = slots.Other.Side
+	if slots.Other.Probe.Ext4 {
+		st.OtherLabel = slots.Other.Probe.Label
+	}
 	bs, berr := LoadBoot(s.Layout.DataDir)
 	if berr != nil {
 		s.log().Warn("imageupdate: reading the boot state", "err", berr)
 	}
-	if bs == nil {
-		return st
-	}
-	if bs.Pending != nil {
-		if bs.Pending.Side == slots.Other.Side {
+	if bs != nil {
+		if bs.Pending != nil && bs.Pending.Side == slots.Other.Side {
 			st.Bootable = bs.Pending.SHA256 != "" && !bs.Pending.Confirmed
-			st.Switched = bs.Pending.Side != slots.Current.Side
+			st.Switched = !bs.Pending.Confirmed
+			if bs.Pending.Image != "" {
+				st.OtherVersion = bs.Pending.Image
+			}
+		}
+		if bs.Previous != nil && bs.Previous.Side == slots.Other.Side {
+			st.CanRollback = true
+			st.RollbackTo = bs.Previous.Side
+			if st.OtherVersion == "" && bs.Previous.Image != "" {
+				st.OtherVersion = bs.Previous.Image
+			}
+		}
+		if f := bs.Failure; f != nil {
+			st.LastFailure = fmt.Sprintf("root slot %s went back after %s", f.Side, f.Reason)
 		}
 	}
-	if bs.Previous != nil && bs.Previous.Side == slots.Other.Side {
-		st.CanRollback = true
-		st.RollbackTo = bs.Previous.Side
-	}
-	if f := bs.Failure; f != nil {
-		st.LastFailure = fmt.Sprintf("root slot %s went back after %s", f.Side, f.Reason)
-	}
+	st.OtherPresent = st.Bootable || st.OtherVersion != "" || slots.Other.Probe.Populated
 	return st
 }
 
