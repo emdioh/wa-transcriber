@@ -160,12 +160,23 @@ done
 OVL="$HERE/board/common/rootfs-overlay"
 for f in etc/inittab etc/fstab etc/init.d/S00boot etc/init.d/S01data \
 	etc/init.d/S02console etc/init.d/S40ntpd etc/init.d/S90watchdog \
-	usr/lib/wat/sd.sh; do
+	usr/lib/wat/sd.sh usr/lib/wat/run-app.sh; do
 	[ -f "$OVL/$f" ] || fail "missing overlay file $f"
 done
-for s in "$OVL"/etc/init.d/S*; do
-	[ -x "$s" ] || fail "init script $(basename "$s") is not executable"
+for s in "$OVL"/etc/init.d/S* "$OVL/usr/lib/wat/run-app.sh"; do
+	[ -x "$s" ] || fail "script $(basename "$s") is not executable"
 done
+sh -n "$OVL/usr/lib/wat/run-app.sh" ||
+	fail "run-app.sh has a shell syntax error"
+# App log capture (wat-f2z.15): stderr goes only to /dev/console otherwise and
+# is invisible on the USB gadget ttyGS0. run-app.sh sends stdout+stderr to
+# /tmp/app.log with rotation on respawn and execs wa-transcriber directly.
+grep -q '^::respawn:/usr/lib/wat/run-app\.sh /usr/bin/wa-transcriber ' "$OVL/etc/inittab" ||
+	fail "inittab does not wrap wa-transcriber with /usr/lib/wat/run-app.sh"
+grep -q '/tmp/app\.log' "$OVL/usr/lib/wat/run-app.sh" ||
+	fail "run-app.sh does not write to /tmp/app.log"
+grep -q '^exec "\$@"$' "$OVL/usr/lib/wat/run-app.sh" ||
+	fail "run-app.sh must exec \"\$@\" so init tracks the app PID directly"
 grep -q 'wa-transcriber -data /data -network managed -listen :80' "$OVL/etc/inittab" ||
 	fail "inittab does not respawn the transcriber in managed mode"
 # Binary self-updates (D17): init starts the factory binary, and that same
@@ -365,6 +376,38 @@ ok "rootfs overlay"
 	}
 ) || fail "sd.sh helpers return the wrong device names"
 ok "sd.sh helpers"
+
+# --- app log wrapper (unit test, no hardware) ------------------------------
+
+(
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	log="$tmp/app.log"
+	WAT_APP_LOG="$log" WAT_APP_LOG_MAX=20 "$OVL/usr/lib/wat/run-app.sh" \
+		sh -c 'echo out-line; echo err-line >&2'
+	grep -q '^out-line$' "$log" && grep -q '^err-line$' "$log" || {
+		echo "FAIL: run-app.sh did not capture stdout and stderr" >&2
+		exit 1
+	}
+	printf '01234567890123456789\n' >>"$log"
+	WAT_APP_LOG="$log" WAT_APP_LOG_MAX=20 "$OVL/usr/lib/wat/run-app.sh" \
+		sh -c 'echo after-rotate'
+	[ -f "${log}.prev" ] && grep -q '^out-line$' "${log}.prev" || {
+		echo "FAIL: run-app.sh did not rotate oversized log to .prev" >&2
+		exit 1
+	}
+	grep -q '^after-rotate$' "$log" && ! grep -q '^out-line$' "$log" || {
+		echo "FAIL: run-app.sh did not start a fresh log after rotation" >&2
+		exit 1
+	}
+	rc=0
+	WAT_APP_LOG="$log" "$OVL/usr/lib/wat/run-app.sh" sh -c 'exit 42' || rc=$?
+	[ "$rc" -eq 42 ] || {
+		echo "FAIL: run-app.sh did not preserve exit code 42 (got $rc)" >&2
+		exit 1
+	}
+) || fail "run-app.sh log capture/rotation unit test failed"
+ok "run-app.sh wrapper"
 
 # --- wat.txt template ------------------------------------------------------
 

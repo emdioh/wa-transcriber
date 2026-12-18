@@ -25,7 +25,9 @@ null::sysinit:/bin/ln -sf /proc/self/fd/2 /dev/stderr
 # binary verifies the signed release and execs the version on /data before it
 # does anything else. -bootstrap is what a restart re-execs, so /data/bin
 # always goes through this gate instead of skipping it.
-::respawn:/usr/bin/wa-transcriber -data /data -network managed -listen :80 -watchdog /dev/watchdog -update-dir /data/bin -bootstrap /usr/bin/wa-transcriber -image-update /data
+# run-app.sh appends stdout/stderr to /tmp/app.log (with rotation on respawn)
+# and execs the binary so init still tracks its PID directly.
+::respawn:/usr/lib/wat/run-app.sh /usr/bin/wa-transcriber -data /data -network managed -listen :80 -watchdog /dev/watchdog -update-dir /data/bin -bootstrap /usr/bin/wa-transcriber -image-update /data
 
 # Debug shell: prefer the console= line in wat.txt (S02console), which also
 # covers the USB gadget and HDMI. This manual line is a last resort.
