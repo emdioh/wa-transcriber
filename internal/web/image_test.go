@@ -359,3 +359,61 @@ func TestSizeText(t *testing.T) {
 		}
 	}
 }
+
+func TestImageCardShowsDownloadNoteAndProgress(t *testing.T) {
+	u := newImageHarness(t, ImageStatus{
+		Enabled: true, Current: "v1.1.0", Ready: true,
+		Slot: "A", OtherSlot: "B",
+		Available: "v1.2.0", ImageSize: 184 << 20, Installable: true,
+	})
+	// When an image is installable (not running), the card notes that a
+	// download can take minutes and does not auto-refresh.
+	_, _, body := u.get(u.c, "/system")
+	if !strings.Contains(body, "can take minutes") {
+		t.Fatalf("available image card missing slow-download note:\n%s", body)
+	}
+	if strings.Contains(body, `data-refresh="busy"`) {
+		t.Fatalf("idle image card unexpectedly sets data-refresh=busy:\n%s", body)
+	}
+
+	// While an image update is running, the card shows live phase/bytes/percent,
+	// hides the install form, enables auto-refresh, and rejects duplicate POSTs.
+	u.up.mu.Lock()
+	u.up.st.Running = true
+	u.up.st.Phase = "downloading"
+	u.up.st.DoneBytes = 92 << 20
+	u.up.st.TotalBytes = 184 << 20
+	u.up.mu.Unlock()
+
+	_, _, body = u.get(u.c, "/system")
+	for _, want := range []string{
+		`data-refresh="busy"`, "In progress", "downloading", "92 MB / 184 MB", "50 %", "can take minutes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("running image card missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `action="/system/image/install"`) {
+		t.Fatalf("running image card still offers the install form:\n%s", body)
+	}
+
+	_, _, page := u.post(u.c, "/system/image/install", url.Values{"confirm": {"yes"}})
+	if !strings.Contains(page, "already running") {
+		t.Fatalf("duplicate image install was not refused:\n%s", page)
+	}
+	if _, installs, _ := u.up.counts(); installs != 0 {
+		t.Fatalf("installs = %d while running, want 0", installs)
+	}
+
+	// Verifying phase is rendered too.
+	u.up.mu.Lock()
+	u.up.st.Phase = "verifying"
+	u.up.st.DoneBytes = 184 << 20
+	u.up.mu.Unlock()
+	_, _, body = u.get(u.c, "/system")
+	for _, want := range []string{"verifying", "184 MB / 184 MB", "100 %"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("verifying image card missing %q:\n%s", want, body)
+		}
+	}
+}

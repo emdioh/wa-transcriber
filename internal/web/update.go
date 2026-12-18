@@ -26,6 +26,12 @@ type UpdateStatus struct {
 	CanRollback bool
 	RollbackTo  string // the version "back to" would run
 	LastFailure string // "v0.2.0 was rolled back: 3 starts without becoming healthy"
+	// Running, Phase, DoneBytes and TotalBytes report an in-flight install so
+	// a reloaded page or second tab shows live download progress.
+	Running    bool
+	Phase      string // "downloading", "verifying"
+	DoneBytes  int64
+	TotalBytes int64
 }
 
 // Updater is what the UI needs from the update service. Each action returns
@@ -64,6 +70,12 @@ type updateView struct {
 	AutoEnv      string
 	UpdateChecks []string
 	ReloadSecs   int
+	// While an install runs: phase, bytes and percentage, matching flashView.
+	Phase      string
+	Progress   string // "12 MB / 24 MB"
+	Percent    int
+	HasPercent bool
+	Refreshing bool
 }
 
 // updateStatus asks the updater, when there is one and it is enabled.
@@ -91,8 +103,43 @@ func (s *Server) updatePageView(ctx context.Context) (*updateView, bool) {
 		AutoEnv:      env["update_auto"],
 		UpdateChecks: config.UpdateChecks,
 		ReloadSecs:   updateReloadSeconds,
+		Refreshing:   st.Running,
+	}
+	if st.Running {
+		v.Phase, v.Progress, v.Percent, v.HasPercent = formatProgress(st.Phase, st.DoneBytes, st.TotalBytes)
 	}
 	return v, true
+}
+
+// formatProgress renders an in-flight download, write or verification phase
+// and byte count for the Software and System image cards.
+func formatProgress(phase string, done, total int64) (label, bytes string, pct int, hasPct bool) {
+	label = phase
+	if label == "" {
+		label = "downloading"
+	}
+	if total > 0 {
+		if done < 0 {
+			done = 0
+		}
+		if done > total {
+			done = total
+		}
+		pct = int(done * 100 / total)
+		hasPct = true
+		doneText := sizeText(done)
+		if doneText == "" {
+			if total < 1<<20 {
+				doneText = "0 kB"
+			} else {
+				doneText = "0 MB"
+			}
+		}
+		bytes = doneText + " / " + sizeText(total)
+	} else if done > 0 {
+		bytes = sizeText(done)
+	}
+	return label, bytes, pct, hasPct
 }
 
 // checkedText renders the age of the last check; empty when it never ran.
@@ -113,10 +160,16 @@ func (s *Server) updateAction(w http.ResponseWriter, r *http.Request, what, name
 		return UpdateStatus{}, false
 	}
 	timeout := updateCheckTimeout
+	parent := r.Context()
 	if name != "check" {
 		timeout = updateInstallTimeout
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	if name == "install" {
+		// Detach from the HTTP request like flashInstall: reloading the page
+		// or a locked phone screen must not abort an in-flight download.
+		parent = context.WithoutCancel(parent)
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	var (
 		st  UpdateStatus
@@ -153,6 +206,10 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 func (s *Server) updateInstall(w http.ResponseWriter, r *http.Request) {
 	if r.PostFormValue("confirm") != "yes" {
 		s.back(w, r, "/system", false, "Tick the box to confirm the update.")
+		return
+	}
+	if st, ok := s.updateStatus(r.Context()); ok && st.Running {
+		s.back(w, r, "/system", false, "An update is already running: watch the log.")
 		return
 	}
 	st, ok := s.updateAction(w, r, "install the update", "install")

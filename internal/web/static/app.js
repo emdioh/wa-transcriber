@@ -95,12 +95,13 @@
     }, 3000);
   };
 
-  // System page: while an install to the internal storage runs, reload the
-  // page so the progress and the final result show up without a click. The
-  // install itself is not tied to this page (the server detaches it from the
-  // request), so a reload here only refreshes what is displayed.
-  var initFlash = function () {
-    var card = document.querySelector('[data-flash="busy"]');
+  // System page: while an install to the internal storage or a software/image
+  // update runs, reload the page so the progress and the final result show up
+  // without a click. The install itself is not tied to this page (the server
+  // detaches it from the request), so a reload here only refreshes what is
+  // displayed.
+  var initSystemRefresh = function () {
+    var card = document.querySelector('[data-flash="busy"], [data-refresh="busy"]');
     if (!card) return;
     setTimeout(function () { location.reload(); }, 5000);
   };
@@ -108,5 +109,5 @@
   initPairing();
   initLogs();
   initRestart();
-  initFlash();
+  initSystemRefresh();
 })();

@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -616,4 +619,157 @@ func TestStatusOnOldLayout(t *testing.T) {
 	if st.Ready {
 		t.Fatalf("an old layout reports ready: %+v", st)
 	}
+}
+
+func TestDownloaderProgressAndStatus(t *testing.T) {
+	const size = 512 << 10 // spans multiple 256 KiB copyCtx chunks
+	body, sum := image(size)
+	split := size / 2
+
+	t.Run("chunked download and verify", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = w.Write(body[:split])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-release
+			_, _ = w.Write(body[split:])
+		}))
+		defer srv.Close()
+
+		d := newFakeDevice(t)
+		svc := d.service()
+		var mu sync.Mutex
+		var seen []Progress
+		sawPartial := make(chan struct{})
+		var once sync.Once
+		svc.OnProgress = func(p Progress) {
+			mu.Lock()
+			seen = append(seen, p)
+			mu.Unlock()
+			if p.Running && p.Phase == "downloading" && p.DoneBytes > 0 && p.DoneBytes < p.TotalBytes {
+				once.Do(func() { close(sawPartial) })
+			}
+		}
+
+		dl := &Downloader{Client: srv.Client()}
+		done := make(chan error, 1)
+		go func() {
+			_, err := dl.Fetch(context.Background(), srv.URL+"/img", svc, int64(len(body)), sum)
+			done <- err
+		}()
+
+		select {
+		case <-sawPartial:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for partial download progress")
+		}
+
+		// Status() must report live progress without blocking on Install's lock.
+		st := svc.Status()
+		if !st.Running || st.Phase != "downloading" || st.DoneBytes <= 0 || st.DoneBytes >= int64(len(body)) || st.TotalBytes != int64(len(body)) {
+			close(release)
+			t.Fatalf("mid-download Status() = %+v", st)
+		}
+
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+
+		after := svc.Status()
+		if after.Running || after.Phase != "" || after.DoneBytes != 0 || after.TotalBytes != 0 {
+			t.Fatalf("Status() after Fetch = %+v, want cleared progress", after)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		var maxDownload, maxVerify int64
+		for _, p := range seen {
+			switch p.Phase {
+			case "downloading":
+				if p.DoneBytes < maxDownload {
+					t.Fatalf("downloading DoneBytes went backwards: %d < %d", p.DoneBytes, maxDownload)
+				}
+				maxDownload = p.DoneBytes
+			case "verifying":
+				if p.DoneBytes < maxVerify {
+					t.Fatalf("verifying DoneBytes went backwards: %d < %d", p.DoneBytes, maxVerify)
+				}
+				maxVerify = p.DoneBytes
+			}
+		}
+		if maxDownload != int64(len(body)) {
+			t.Fatalf("max downloading DoneBytes = %d, want %d", maxDownload, len(body))
+		}
+		if maxVerify != int64(len(body)) {
+			t.Fatalf("max verifying DoneBytes = %d, want %d", maxVerify, len(body))
+		}
+		if len(seen) == 0 || seen[len(seen)-1].Running {
+			t.Fatalf("final OnProgress did not clear Running: %+v", seen)
+		}
+	})
+
+	t.Run("clears on error", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(body[:split])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-release
+			// Truncated body triggers an error.
+		}))
+		defer srv.Close()
+
+		d := newFakeDevice(t)
+		svc := d.service()
+		sawPartial := make(chan struct{})
+		var once sync.Once
+		var mu sync.Mutex
+		var last Progress
+		svc.OnProgress = func(p Progress) {
+			mu.Lock()
+			last = p
+			mu.Unlock()
+			if p.Running && p.DoneBytes > 0 {
+				once.Do(func() { close(sawPartial) })
+			}
+		}
+
+		dl := &Downloader{Client: srv.Client()}
+		done := make(chan error, 1)
+		go func() {
+			_, err := dl.Fetch(context.Background(), srv.URL+"/img", svc, int64(len(body)), sum)
+			done <- err
+		}()
+
+		select {
+		case <-sawPartial:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for partial download progress")
+		}
+
+		if st := svc.Status(); !st.Running || st.DoneBytes <= 0 {
+			close(release)
+			t.Fatalf("mid-download Status() = %+v, want Running with bytes", st)
+		}
+
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("truncated Fetch succeeded")
+		}
+		if after := svc.Status(); after.Running || after.Phase != "" || after.DoneBytes != 0 || after.TotalBytes != 0 {
+			t.Fatalf("Status() after failed Fetch = %+v, want cleared progress", after)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if last.Running {
+			t.Fatalf("final OnProgress after error = %+v, want Running=false", last)
+		}
+	})
 }

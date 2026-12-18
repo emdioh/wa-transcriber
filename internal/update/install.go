@@ -19,6 +19,14 @@ import (
 // refused. It only absorbs a skewed manifest size, not a hostile server.
 const partSlack = 64 << 10
 
+// Progress is the live state of a running Fetch: zero when idle.
+type Progress struct {
+	Running    bool
+	Phase      string // "downloading", "verifying"
+	DoneBytes  int64
+	TotalBytes int64
+}
+
 // Installer downloads an asset into Dir and records it as the pending slot.
 // One Installer may be used from several goroutines: a mutex keeps two
 // downloads (and two state updates) from interleaving.
@@ -31,8 +39,30 @@ type Installer struct {
 	// network problem; the check turns it into one sentence before the first
 	// byte (a nearly full /data on a small card).
 	FreeSpace func(dir string) (int64, error)
+	// OnProgress, when not nil, is called as a download advances, when
+	// verification begins, and once with Running=false when Fetch ends.
+	OnProgress func(Progress)
 
-	mu sync.Mutex
+	mu     sync.Mutex
+	progMu sync.Mutex
+	prog   Progress
+}
+
+// Progress returns a snapshot of the in-flight Fetch, or the zero value when
+// idle. It never blocks on a running download.
+func (i *Installer) Progress() Progress {
+	i.progMu.Lock()
+	defer i.progMu.Unlock()
+	return i.prog
+}
+
+func (i *Installer) setProgress(p Progress) {
+	i.progMu.Lock()
+	i.prog = p
+	i.progMu.Unlock()
+	if i.OnProgress != nil {
+		i.OnProgress(p)
+	}
 }
 
 // freeSpace is the request's own probe, or statfs.
@@ -113,6 +143,8 @@ func (i *Installer) Fetch(ctx context.Context, url string, m *Manifest, assetKey
 	}
 
 	part := filepath.Join(upd, fmt.Sprintf("wa-transcriber-%s.part", m.Version))
+	i.setProgress(Progress{Running: true, Phase: "downloading", TotalBytes: asset.Size})
+	defer i.setProgress(Progress{})
 	if part, err := i.download(ctx, url, asset, part); err != nil {
 		return zero, err
 	} else if err := CheckExecutable(part, assetKey); err != nil {
@@ -177,9 +209,19 @@ func (i *Installer) download(ctx context.Context, url string, asset Asset, part 
 		return "", err
 	}
 	h := sha256.New()
+	total := asset.Size
+	if total <= 0 && resp.ContentLength > 0 {
+		total = resp.ContentLength
+	}
+	pw := &progressWriter{
+		total: total,
+		on: func(done, tot int64) {
+			i.setProgress(Progress{Running: true, Phase: "downloading", DoneBytes: done, TotalBytes: tot})
+		},
+	}
 	// Read one byte past the cap so an oversized body is detected, not
 	// silently truncated into a valid-looking shorbut wrong file.
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, limit+1))
+	n, err := io.Copy(io.MultiWriter(f, h, pw), io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return fail(fmt.Errorf("update: download %s: %w", asset.File, err))
 	}
@@ -189,6 +231,7 @@ func (i *Installer) download(ctx context.Context, url string, asset Asset, part 
 	if n != asset.Size {
 		return fail(fmt.Errorf("update: %s is %d bytes, the manifest says %d", asset.File, n, asset.Size))
 	}
+	i.setProgress(Progress{Running: true, Phase: "verifying", DoneBytes: asset.Size, TotalBytes: asset.Size})
 	if got := hex.EncodeToString(h.Sum(nil)); got != asset.SHA256 {
 		return fail(fmt.Errorf("update: %s has sha256 %s, the manifest says %s", asset.File, got, asset.SHA256))
 	}
@@ -203,6 +246,25 @@ func (i *Installer) download(ctx context.Context, url string, asset Asset, part 
 		return "", fmt.Errorf("update: close %s: %w", filepath.Base(part), err)
 	}
 	return part, nil
+}
+
+// progressWriter reports the cumulative bytes written into a MultiWriter.
+type progressWriter struct {
+	done  int64
+	total int64
+	on    func(done, total int64)
+}
+
+func (pw *progressWriter) Write(p []byte) (int, error) {
+	pw.done += int64(len(p))
+	if pw.on != nil {
+		done := pw.done
+		if pw.total > 0 && done > pw.total {
+			done = pw.total
+		}
+		pw.on(done, pw.total)
+	}
+	return len(p), nil
 }
 
 // moveFile renames src to dst (same filesystem: both under the data

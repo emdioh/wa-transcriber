@@ -38,6 +38,64 @@ var (
 	updateInterval = 24 * time.Hour
 )
 
+const (
+	// Periodic progress log steps for binary and OS image downloads: frequent
+	// enough to show movement on slow WiFi without flooding the log ring.
+	updateProgressBytes    = 4 << 20
+	updateProgressInterval = 2 * time.Second
+	imageProgressBytes     = 8 << 20
+	imageProgressInterval  = 2 * time.Second
+)
+
+// progressLog decides when a chunk-level progress callback deserves a log
+// line: on phase changes, every stepBytes, every stepTime, or on completion.
+type progressLog struct {
+	stepBytes int64
+	stepTime  time.Duration
+	now       func() time.Time
+
+	phase     string
+	lastBytes int64
+	lastAt    time.Time
+}
+
+func (p *progressLog) shouldLog(phase string, done, total int64) bool {
+	if phase == "" {
+		return false
+	}
+	now := time.Now()
+	if p.now != nil {
+		now = p.now()
+	}
+	if phase != p.phase {
+		p.phase = phase
+		p.lastBytes = done
+		p.lastAt = now
+		return done > 0 || phase == "verifying"
+	}
+	if done <= p.lastBytes {
+		return false
+	}
+	if done-p.lastBytes >= p.stepBytes ||
+		(p.stepTime > 0 && now.Sub(p.lastAt) >= p.stepTime) ||
+		(total > 0 && done >= total) {
+		p.lastBytes = done
+		p.lastAt = now
+		return true
+	}
+	return false
+}
+
+func progressPercent(done, total int64) int {
+	if total <= 0 || done <= 0 {
+		return 0
+	}
+	if done >= total {
+		return 100
+	}
+	return int(done * 100 / total)
+}
+
 // updatePubKey is the base64 ed25519 public key, injected at build time with
 // -X main.updatePubKey (see the Makefile and release/update-pubkey.txt). An
 // empty value compiles self-updates out: no key, no trust, no feature.
@@ -351,11 +409,17 @@ type updateService struct {
 	// is true and the web UI retries later, so a click never kills a reply.
 	busy func() bool
 
-	mu     sync.Mutex
+	opMu sync.Mutex // serialises Check, Install and Rollback
+
+	mu     sync.Mutex // guards the fields below (never held across I/O)
 	latest *update.Manifest
 	// checkedAt is the last successful check; it survives a restart through
 	// the checker's on-disk cache, which is read at construction.
-	checkedAt time.Time
+	checkedAt  time.Time
+	running    bool
+	phase      string
+	doneBytes  int64
+	totalBytes int64
 }
 
 // newUpdateService builds the service; nil means the feature is off, and nil
@@ -392,17 +456,21 @@ func newUpdateService(dir, current, manifestURL, cachePath string, key ed25519.P
 	return svc
 }
 
-// Status implements web.Updater.
+// Status implements web.Updater. It never blocks on an in-flight download.
 func (s *updateService) Status(context.Context) web.UpdateStatus {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.status()
 }
 
 // Check implements web.Updater: fetch and verify the newest manifest.
 func (s *updateService) Check(ctx context.Context) (web.UpdateStatus, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.running {
+		s.mu.Unlock()
+		return s.status(), errors.New("an update is already running")
+	}
+	s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.check(ctx, true); err != nil {
 		return s.status(), err
 	}
@@ -413,13 +481,25 @@ func (s *updateService) Check(ctx context.Context) (web.UpdateStatus, error) {
 // caller restarts; the boot gate promotes it.
 func (s *updateService) Install(ctx context.Context) (web.UpdateStatus, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.latest == nil || !update.IsUpgrade(s.current, s.latest.Version) {
+	if s.running {
+		s.mu.Unlock()
+		return s.status(), errors.New("an update is already running")
+	}
+	s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	m := s.latest
+	s.mu.Unlock()
+	if m == nil || !update.IsUpgrade(s.current, m.Version) {
 		if err := s.check(ctx, false); err != nil {
 			return s.status(), err
 		}
+		s.mu.Lock()
+		m = s.latest
+		s.mu.Unlock()
 	}
-	m := s.latest
 	if m == nil || !update.IsUpgrade(s.current, m.Version) {
 		return s.status(), errors.New("no new version to install")
 	}
@@ -432,9 +512,46 @@ func (s *updateService) Install(ctx context.Context) (web.UpdateStatus, error) {
 	if s.busy != nil && s.busy() {
 		return s.status(), errors.New("a voice note is queued or running, try again in a minute")
 	}
+	asset, _ := m.Asset(s.asset)
+	s.mu.Lock()
+	s.running = true
+	s.phase = "downloading"
+	s.doneBytes = 0
+	s.totalBytes = asset.Size
+	s.mu.Unlock()
+	clearProgress := func() {
+		s.mu.Lock()
+		s.running = false
+		s.phase = ""
+		s.doneBytes = 0
+		s.totalBytes = 0
+		s.mu.Unlock()
+	}
+	defer clearProgress()
+
+	plog := progressLog{stepBytes: updateProgressBytes, stepTime: updateProgressInterval, now: s.now}
+	s.log.Info("update: downloading", "version", m.Version, "file", asset.File, "bytes", asset.Size)
+	s.install.OnProgress = func(p update.Progress) {
+		if !p.Running {
+			return
+		}
+		s.mu.Lock()
+		s.phase = p.Phase
+		s.doneBytes = p.DoneBytes
+		s.totalBytes = p.TotalBytes
+		s.mu.Unlock()
+		if plog.shouldLog(p.Phase, p.DoneBytes, p.TotalBytes) {
+			s.log.Info("update: "+p.Phase,
+				"done", p.DoneBytes, "total", p.TotalBytes, "percent", progressPercent(p.DoneBytes, p.TotalBytes))
+		}
+	}
+	defer func() { s.install.OnProgress = nil }()
+
 	if _, err := s.install.Fetch(ctx, s.assetURL(m), m, s.asset); err != nil {
+		clearProgress()
 		return s.status(), err
 	}
+	clearProgress()
 	s.log.Warn("update: new version staged", "version", m.Version, "from", s.current)
 	return s.status(), nil
 }
@@ -443,7 +560,13 @@ func (s *updateService) Install(ctx context.Context) (web.UpdateStatus, error) {
 // start and restore the matching snapshot. The caller restarts.
 func (s *updateService) Rollback(context.Context) (web.UpdateStatus, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.running {
+		s.mu.Unlock()
+		return s.status(), errors.New("an update is already running")
+	}
+	s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	slot, err := update.Rollback(s.dir, s.now())
 	if err != nil {
 		return s.status(), err
@@ -454,7 +577,7 @@ func (s *updateService) Rollback(context.Context) (web.UpdateStatus, error) {
 	return s.status(), nil
 }
 
-// check fetches the latest manifest; the caller holds s.mu.
+// check fetches the latest manifest; the caller holds s.opMu.
 func (s *updateService) check(ctx context.Context, force bool) error {
 	fetch := s.checker.Latest
 	if force {
@@ -466,15 +589,34 @@ func (s *updateService) check(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.latest = m
 	s.checkedAt = s.now()
+	s.mu.Unlock()
 	return nil
 }
 
-// status renders the current view; the caller holds s.mu.
+// status renders the current view without holding s.opMu.
 func (s *updateService) status() web.UpdateStatus {
-	st := web.UpdateStatus{Enabled: true, Current: s.current, CheckedAt: s.checkedAt}
-	if m := s.latest; m != nil && update.IsUpgrade(s.current, m.Version) && m.AllowsUpgradeFrom(s.current) {
+	s.mu.Lock()
+	latest := s.latest
+	checkedAt := s.checkedAt
+	running := s.running
+	phase := s.phase
+	doneBytes := s.doneBytes
+	totalBytes := s.totalBytes
+	s.mu.Unlock()
+
+	st := web.UpdateStatus{
+		Enabled:    true,
+		Current:    s.current,
+		CheckedAt:  checkedAt,
+		Running:    running,
+		Phase:      phase,
+		DoneBytes:  doneBytes,
+		TotalBytes: totalBytes,
+	}
+	if m := latest; m != nil && update.IsUpgrade(s.current, m.Version) && m.AllowsUpgradeFrom(s.current) {
 		st.Available = m.Version
 		st.NotesURL = m.NotesURL
 	}

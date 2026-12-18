@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/emdioh/wa-transcriber/internal/imageupdate"
 	"github.com/emdioh/wa-transcriber/internal/update"
+	"github.com/emdioh/wa-transcriber/internal/web"
 )
 
 // fakeBoard is the A/B layout as files: two "partitions", a boot file, a data
@@ -439,4 +442,103 @@ func statDev(fi os.FileInfo) (uint64, bool) {
 		return uint64(st.Dev()), true
 	}
 	return 0, false
+}
+
+func TestImageServiceLiveProgress(t *testing.T) {
+	pub, priv := updateKeys(t)
+	b := newFakeBoard(t)
+	img := bytes.Repeat([]byte("image-progress-data-"), 32<<10) // 640 KiB, spans multiple 256 KiB chunks
+	m := imageManifest(t, "v1.1.0", img)
+	mBytes, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ed25519.Sign(priv, mBytes)
+	split := len(img) / 2
+	release := make(chan struct{})
+	firstSent := make(chan struct{})
+	var firstOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/latest/download/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(mBytes)
+	})
+	mux.HandleFunc("/latest/download/manifest.json.ed25519", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(sig) + "\n"))
+	})
+	mux.HandleFunc("/latest/download/beagle.img", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(img)))
+		_, _ = w.Write(img[:split])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		firstOnce.Do(func() { close(firstSent) })
+		<-release
+		_, _ = w.Write(img[split:])
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	svc := newImageService(b.req, "v1.0.0", srv.URL+"/latest/download/manifest.json", pub, nil, logger)
+	if svc == nil {
+		t.Fatal("service disabled")
+	}
+
+	type res struct {
+		st  web.ImageStatus
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		st, err := svc.Install(context.Background())
+		done <- res{st, err}
+	}()
+
+	select {
+	case <-firstSent:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for first image chunk")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var mid web.ImageStatus
+	for time.Now().Before(deadline) {
+		mid = svc.Status(context.Background())
+		if mid.Running && mid.Phase == "downloading" && mid.DoneBytes > 0 && mid.DoneBytes < int64(len(img)) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !mid.Running || mid.Phase != "downloading" || mid.DoneBytes <= 0 || mid.TotalBytes != int64(len(img)) {
+		close(release)
+		t.Fatalf("mid-install Status() = %+v", mid)
+	}
+
+	if _, err := svc.Install(context.Background()); err == nil || !strings.Contains(err.Error(), "already running") {
+		close(release)
+		t.Fatalf("concurrent image Install = %v, want already running", err)
+	}
+
+	close(release)
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("Install: %v", r.err)
+	}
+	if r.st.Running || r.st.Phase != "" || r.st.DoneBytes != 0 || r.st.TotalBytes != 0 {
+		t.Fatalf("Install returned uncleared progress: %+v", r.st)
+	}
+	if after := svc.Status(context.Background()); after.Running || after.DoneBytes != 0 || after.TotalBytes != 0 {
+		t.Fatalf("Status() after Install = %+v, want cleared", after)
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "imageupdate: downloading") || !strings.Contains(logs, "imageupdate: verifying") {
+		t.Fatalf("expected image download and verifying log lines, got:\n%s", logs)
+	}
 }

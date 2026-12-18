@@ -180,9 +180,15 @@ type imageService struct {
 	busy    func() bool
 	log     *slog.Logger
 
-	mu        sync.Mutex
-	latest    *update.Manifest
-	checkedAt time.Time
+	opMu sync.Mutex // serialises Check, Install and Rollback
+
+	mu         sync.Mutex // guards the fields below (never held across I/O)
+	latest     *update.Manifest
+	checkedAt  time.Time
+	running    bool
+	phase      string
+	doneBytes  int64
+	totalBytes int64
 }
 
 // newImageService builds the service; nil means the feature is off and main
@@ -226,10 +232,8 @@ func newImageService(req imageRequest, current, manifestURL string, key ed25519.
 	return s
 }
 
-// Status implements web.ImageUpdater.
+// Status implements web.ImageUpdater. It never blocks on an in-flight install.
 func (s *imageService) Status(context.Context) web.ImageStatus {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.status()
 }
 
@@ -237,13 +241,21 @@ func (s *imageService) Status(context.Context) web.ImageStatus {
 // report which image this board could install.
 func (s *imageService) Check(ctx context.Context) (web.ImageStatus, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.running {
+		s.mu.Unlock()
+		return s.status(), errors.New("an image update is already running")
+	}
+	s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	m, err := s.checker.Refresh(ctx)
 	if err != nil {
 		return s.status(), err
 	}
+	s.mu.Lock()
 	s.latest = m
 	s.checkedAt = time.Now()
+	s.mu.Unlock()
 	return s.status(), nil
 }
 
@@ -253,37 +265,91 @@ func (s *imageService) Check(ctx context.Context) (web.ImageStatus, error) {
 // what it runs now.
 func (s *imageService) Install(ctx context.Context) (web.ImageStatus, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.running {
+		s.mu.Unlock()
+		return s.status(), errors.New("an image update is already running")
+	}
+	s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.ready(); err != nil {
 		return s.status(), err
 	}
 	if s.busy != nil && s.busy() {
 		return s.status(), errors.New("a voice note is queued or running, try again in a minute")
 	}
-	if s.latest == nil {
-		m, err := s.checker.Latest(ctx)
+	s.mu.Lock()
+	m := s.latest
+	s.mu.Unlock()
+	if m == nil {
+		fetched, err := s.checker.Latest(ctx)
 		if err != nil {
 			return s.status(), err
 		}
-		s.latest = m
+		s.mu.Lock()
+		s.latest = fetched
 		s.checkedAt = time.Now()
+		s.mu.Unlock()
+		m = fetched
 	}
-	img, ok := s.image(s.latest)
+	img, ok := s.image(m)
 	if !ok {
-		return s.status(), fmt.Errorf("%s carries no image for this board", s.latest.Version)
+		return s.status(), fmt.Errorf("%s carries no image for this board", m.Version)
 	}
 	if img.NeedsLayout() {
 		// Never download 200 MB to find out the disk layout is wrong.
 		return s.status(), errors.New("the release needs a newer partition layout: reflash once to enable image updates")
 	}
-	s.log.Warn("imageupdate: downloading", "version", s.latest.Version, "file", img.File, "bytes", img.Size)
+
+	s.mu.Lock()
+	s.running = true
+	s.phase = "downloading"
+	s.doneBytes = 0
+	s.totalBytes = img.Size
+	s.mu.Unlock()
+	clearProgress := func() {
+		s.mu.Lock()
+		s.running = false
+		s.phase = ""
+		s.doneBytes = 0
+		s.totalBytes = 0
+		s.mu.Unlock()
+	}
+	defer clearProgress()
+
+	plog := progressLog{stepBytes: imageProgressBytes, stepTime: imageProgressInterval}
+	s.svc.OnProgress = func(p imageupdate.Progress) {
+		if !p.Running {
+			return
+		}
+		s.mu.Lock()
+		s.phase = p.Phase
+		s.doneBytes = p.DoneBytes
+		s.totalBytes = p.TotalBytes
+		s.mu.Unlock()
+		if plog.shouldLog(p.Phase, p.DoneBytes, p.TotalBytes) {
+			s.log.Info("imageupdate: "+p.Phase,
+				"done", p.DoneBytes, "total", p.TotalBytes, "percent", progressPercent(p.DoneBytes, p.TotalBytes))
+		}
+	}
+	defer func() { s.svc.OnProgress = nil }()
+
+	s.log.Warn("imageupdate: downloading", "version", m.Version, "file", img.File, "bytes", img.Size)
 	if _, err := s.dl.Fetch(ctx, s.assetURL(img), s.svc, img.Size, img.SHA256); err != nil {
+		clearProgress()
 		return s.status(), err
 	}
-	if err := s.svc.Switch(s.latest.Version); err != nil {
+	s.mu.Lock()
+	s.phase = "verifying"
+	s.doneBytes = img.Size
+	s.totalBytes = img.Size
+	s.mu.Unlock()
+	if err := s.svc.Switch(m.Version); err != nil {
+		clearProgress()
 		return s.status(), err
 	}
-	s.log.Warn("imageupdate: image installed on the other slot, reboot needed", "version", s.latest.Version)
+	clearProgress()
+	s.log.Warn("imageupdate: image installed on the other slot, reboot needed", "version", m.Version)
 	return s.status(), nil
 }
 
@@ -291,7 +357,13 @@ func (s *imageService) Install(ctx context.Context) (web.ImageStatus, error) {
 // slot again. The caller reboots.
 func (s *imageService) Rollback(context.Context) (web.ImageStatus, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.running {
+		s.mu.Unlock()
+		return s.status(), errors.New("an image update is already running")
+	}
+	s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.ready(); err != nil {
 		return s.status(), err
 	}
@@ -310,9 +382,24 @@ func (s *imageService) ready() error {
 	return nil
 }
 
-// status renders the card; the caller holds s.mu.
+// status renders the card without holding s.opMu.
 func (s *imageService) status() web.ImageStatus {
-	out := web.ImageStatus{Enabled: true, Current: s.current}
+	s.mu.Lock()
+	latest := s.latest
+	running := s.running
+	phase := s.phase
+	doneBytes := s.doneBytes
+	totalBytes := s.totalBytes
+	s.mu.Unlock()
+
+	out := web.ImageStatus{
+		Enabled:    true,
+		Current:    s.current,
+		Running:    running,
+		Phase:      phase,
+		DoneBytes:  doneBytes,
+		TotalBytes: totalBytes,
+	}
 	if s.svc == nil {
 		out.LayoutError = "reflash once to enable image updates"
 	} else {
@@ -328,16 +415,22 @@ func (s *imageService) status() web.ImageStatus {
 		out.CanRollback = live.CanRollback
 		out.RollbackTo = live.RollbackTo
 		out.LastFailure = live.LastFailure
+		if !out.Running && live.Running {
+			out.Running = live.Running
+			out.Phase = live.Phase
+			out.DoneBytes = live.DoneBytes
+			out.TotalBytes = live.TotalBytes
+		}
 		if !live.Ready {
 			out.LayoutError = "reflash once to enable image updates"
 		}
 	}
-	if img, ok := s.image(s.latest); ok {
-		out.Available = s.latest.Version
-		out.NotesURL = s.latest.NotesURL
+	if img, ok := s.image(latest); ok {
+		out.Available = latest.Version
+		out.NotesURL = latest.NotesURL
 		out.ImageSize = img.Size
-		out.Installable = update.IsUpgrade(s.current, s.latest.Version) &&
-			s.latest.AllowsUpgradeFrom(s.current) && !img.NeedsLayout()
+		out.Installable = update.IsUpgrade(s.current, latest.Version) &&
+			latest.AllowsUpgradeFrom(s.current) && !img.NeedsLayout()
 		if img.NeedsLayout() {
 			out.LayoutError = "reflash once to enable image updates"
 		}
