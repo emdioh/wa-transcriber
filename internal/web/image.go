@@ -27,10 +27,17 @@ type ImageStatus struct {
 	// Ready says the two root slots could be told apart.
 	Ready bool
 	// Slot and OtherSlot are "A"/"B"; Bootable says the inactive slot holds
-	// a verified image (false = unknown).
-	Slot      string
-	OtherSlot string
-	Bootable  bool
+	// a verified image written by Install. OtherPresent says the inactive
+	// slot holds an image (recorded in image-boot.json or found by probing
+	// its ext4 superblock); OtherVersion is the recorded version when known
+	// ("" means version unknown), and OtherLabel is the probed ext4 volume
+	// label when present.
+	Slot         string
+	OtherSlot    string
+	Bootable     bool
+	OtherPresent bool
+	OtherVersion string
+	OtherLabel   string
 	// Switched is set between the switch and the confirmation: the device
 	// has to reboot (or has just rebooted) into the new slot.
 	Switched bool

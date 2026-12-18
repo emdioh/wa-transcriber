@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -243,6 +244,37 @@ func TestImageServiceInstallAndRollback(t *testing.T) {
 	}
 	if !strings.Contains(b.bootFile(), "root=/dev/mmcblk0p2 ro") {
 		t.Fatalf("boot file after rollback: %q", b.bootFile())
+	}
+}
+
+func TestImageServiceProbesHandSwitchedSlot(t *testing.T) {
+	pub, priv := updateKeys(t)
+	b := newFakeBoard(t)
+	// Simulate booting slot B by hand without /data/image-boot.json while
+	// slot A (mmcblk0p2) holds a populated ext4 root filesystem.
+	ext4 := make([]byte, 4096)
+	sb := ext4[1024:]
+	binary.LittleEndian.PutUint32(sb[0x00:0x04], 40960)
+	binary.LittleEndian.PutUint32(sb[0x10:0x14], 40000)
+	binary.LittleEndian.PutUint16(sb[0x38:0x3a], 0xEF53)
+	copy(sb[0x78:0x78+16], "wat-root-a")
+	if err := os.WriteFile(filepath.Join(b.dir, "mmcblk0p2"), ext4, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.switchTo("mmcblk0p3")
+
+	srv := newImageServer(t, priv, imageManifest(t, "v1.1.0", []byte("img")), []byte("img"))
+	svc := newFakeImageService(t, b, srv, pub)
+
+	st := svc.Status(context.Background())
+	if !st.Ready || st.Slot != "B" || st.OtherSlot != "A" {
+		t.Fatalf("slots: %+v", st)
+	}
+	if !st.OtherPresent || st.OtherVersion != "" || st.OtherLabel != "wat-root-a" {
+		t.Fatalf("hand-switched slot A status = %+v, want OtherPresent=true OtherVersion=\"\" OtherLabel=wat-root-a", st)
+	}
+	if st.Bootable || st.CanRollback {
+		t.Fatalf("hand-switched slot should not be Bootable or CanRollback: %+v", st)
 	}
 }
 
