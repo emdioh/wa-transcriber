@@ -13,11 +13,13 @@ import (
 	"time"
 )
 
-// SavedNetwork is one WiFi network remembered by the device. The passphrase
-// is never stored: PSK holds the 64-hex WPA PSK derived from it.
+// SavedNetwork is one WiFi network remembered by the device. For WPA-PSK
+// networks the passphrase is never stored: PSK holds the 64-hex WPA PSK
+// derived from it. For open networks Open is true and PSK is empty.
 type SavedNetwork struct {
 	SSID     string    `json:"ssid"`
-	PSK      string    `json:"psk"`
+	PSK      string    `json:"psk,omitempty"`
+	Open     bool      `json:"open,omitempty"`
 	LastOK   time.Time `json:"last_ok,omitempty"`
 	Priority int       `json:"priority"`
 }
@@ -60,17 +62,30 @@ func (s *WifiStore) List() []SavedNetwork {
 	return out
 }
 
-// Save adds or replaces ssid with the given passphrase. New networks get the
-// highest priority so they are tried first.
-func (s *WifiStore) Save(ssid, passphrase string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := s.cur
+// deriveCreds turns a passphrase into the stored credentials: an empty
+// passphrase represents an open network (no PSK); a non-empty passphrase is
+// turned into the 64-hex WPA PSK with PBKDF2.
+func deriveCreds(ssid, passphrase string) (psk string, open bool, err error) {
+	if passphrase == "" {
+		return "", true, nil
+	}
 	key, err := pbkdf2.Key(sha1.New, passphrase, []byte(ssid), 4096, 32)
+	if err != nil {
+		return "", false, err
+	}
+	return hex.EncodeToString(key), false, nil
+}
+
+// Save adds or replaces ssid with the given passphrase (empty for an open
+// network). New networks get the highest priority so they are tried first.
+func (s *WifiStore) Save(ssid, passphrase string) error {
+	psk, open, err := deriveCreds(ssid, passphrase)
 	if err != nil {
 		return err
 	}
-	psk := hex.EncodeToString(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := wifiFile{Networks: append([]SavedNetwork(nil), s.cur.Networks...)}
 	prio := 1
 	for _, n := range next.Networks {
 		if n.Priority >= prio {
@@ -81,6 +96,7 @@ func (s *WifiStore) Save(ssid, passphrase string) error {
 	for i := range next.Networks {
 		if next.Networks[i].SSID == ssid {
 			next.Networks[i].PSK = psk
+			next.Networks[i].Open = open
 			next.Networks[i].Priority = prio
 			next.Networks[i].LastOK = time.Time{}
 			replaced = true
@@ -88,7 +104,7 @@ func (s *WifiStore) Save(ssid, passphrase string) error {
 		}
 	}
 	if !replaced {
-		next.Networks = append(next.Networks, SavedNetwork{SSID: ssid, PSK: psk, Priority: prio})
+		next.Networks = append(next.Networks, SavedNetwork{SSID: ssid, PSK: psk, Open: open, Priority: prio})
 	}
 	if err := writeWifi(s.path, next); err != nil {
 		return err
@@ -97,20 +113,20 @@ func (s *WifiStore) Save(ssid, passphrase string) error {
 	return nil
 }
 
-// Ensure saves ssid with passphrase unless it is already saved with exactly
-// that passphrase, and reports whether anything changed. It is the import
-// path (wat.txt), so a boot that changes nothing must not reorder the list:
-// Save always promotes the network it touches, and a card prepared once must
-// not keep pushing that network ahead of the one added in the web UI.
+// Ensure saves ssid with passphrase (empty for an open network) unless it is
+// already saved with the exact same credentials, and reports whether anything
+// changed. It is the import path (wat.txt), so a boot that changes nothing
+// must not reorder the list: Save always promotes the network it touches, and
+// a card prepared once must not keep pushing that network ahead of the one
+// added in the web UI.
 func (s *WifiStore) Ensure(ssid, passphrase string) (bool, error) {
-	key, err := pbkdf2.Key(sha1.New, passphrase, []byte(ssid), 4096, 32)
+	psk, open, err := deriveCreds(ssid, passphrase)
 	if err != nil {
 		return false, err
 	}
-	psk := hex.EncodeToString(key)
 	s.mu.Lock()
 	for _, n := range s.cur.Networks {
-		if n.SSID == ssid && n.PSK == psk {
+		if n.SSID == ssid && n.PSK == psk && n.Open == open {
 			s.mu.Unlock()
 			return false, nil
 		}

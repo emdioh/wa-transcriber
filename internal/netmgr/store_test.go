@@ -111,3 +111,60 @@ func TestWifiStoreReloadsFromDisk(t *testing.T) {
 		t.Fatalf("reload = %+v", nets)
 	}
 }
+
+func TestWifiStoreOpenNetworkRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wifi.json")
+	s, err := OpenWifiStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save("cafe-open", ""); err != nil {
+		t.Fatal(err)
+	}
+	nets := s.List()
+	if len(nets) != 1 || !nets[0].Open || nets[0].PSK != "" {
+		t.Fatalf("open save = %+v", nets)
+	}
+	// Reload from disk preserves Open=true and empty PSK.
+	s2, err := OpenWifiStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nets = s2.List()
+	if len(nets) != 1 || nets[0].SSID != "cafe-open" || !nets[0].Open || nets[0].PSK != "" {
+		t.Fatalf("reload open = %+v", nets)
+	}
+	// Ensure is idempotent for open networks.
+	if changed, err := s2.Ensure("cafe-open", ""); err != nil || changed {
+		t.Fatalf("Ensure(open) = %v, %v; want false, nil", changed, err)
+	}
+	// Switching from open to WPA and back updates both Open and PSK.
+	if changed, err := s2.Ensure("cafe-open", "now secured"); err != nil || !changed {
+		t.Fatalf("Ensure(wpa) = %v, %v; want true, nil", changed, err)
+	}
+	if n := s2.List()[0]; n.Open || len(n.PSK) != 64 {
+		t.Fatalf("after switch to WPA = %+v", n)
+	}
+	if err := s2.Save("cafe-open", ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := s2.List()[0]; !n.Open || n.PSK != "" {
+		t.Fatalf("after switch back to open = %+v", n)
+	}
+}
+
+func TestWifiStoreLegacyJSONBackwardsCompatible(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wifi.json")
+	legacy := `{"networks":[{"ssid":"old-wpa","psk":"f6d02111aaaf20c1ee53179f99ebaf3a63dadc857cb5aed178e600c73b856620","priority":1}]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenWifiStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nets := s.List()
+	if len(nets) != 1 || nets[0].Open || len(nets[0].PSK) != 64 {
+		t.Fatalf("legacy load = %+v", nets)
+	}
+}

@@ -685,8 +685,13 @@ func (s *Server) networkConnect(w http.ResponseWriter, r *http.Request) {
 		s.back(w, r, "/network", false, "Choose a network.")
 		return
 	}
-	if len(pass) < 8 && r.PostFormValue("secured") == "1" {
+	secured := r.PostFormValue("secured") == "1"
+	if (secured || pass != "") && len(pass) < 8 {
 		s.back(w, r, "/network", false, "The passphrase needs at least 8 characters.")
+		return
+	}
+	if len(pass) > 63 {
+		s.back(w, r, "/network", false, "The passphrase must be at most 63 characters.")
 		return
 	}
 	wasAP := s.opts.Network.InAPMode()
