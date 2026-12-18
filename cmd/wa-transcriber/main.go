@@ -219,7 +219,7 @@ func run() error {
 		go proc.Default().ReapLoop(ctx, "/proc", time.Second)
 	}
 
-	nm, err := netmgr.NewWithData(*networkMode, *dataDir)
+	nm, err := netmgr.NewWithData(*networkMode, *dataDir, netmgr.WithConfigStore(cfg))
 	if err != nil {
 		return err
 	}

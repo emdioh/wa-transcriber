@@ -757,8 +757,15 @@ func (s *Server) networkPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := netmgr.APPolicy(strings.ToLower(r.PostFormValue("policy")))
-	if err := s.opts.Network.SetAPPolicy(p); err != nil {
+	switch p {
+	case netmgr.APAuto, netmgr.APAlways, netmgr.APNever:
+	default:
 		s.back(w, r, "/network", false, "Unknown policy.")
+		return
+	}
+	if err := s.opts.Network.SetAPPolicy(p); err != nil {
+		s.opts.Log.Error("saving setup AP policy", "err", err)
+		s.back(w, r, "/network", false, "Could not save the policy.")
 		return
 	}
 	s.back(w, r, "/network", true, "Setup access point: "+string(p)+".")

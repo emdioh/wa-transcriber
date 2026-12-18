@@ -86,12 +86,12 @@ func New(mode string) (Manager, error) {
 
 // NewWithData is New with an explicit data directory (managed mode keeps its
 // saved WiFi networks there).
-func NewWithData(mode, dataDir string) (Manager, error) {
+func NewWithData(mode, dataDir string, opts ...ManagedOption) (Manager, error) {
 	switch mode {
 	case "none":
 		return &none{addrs: status.Addresses}, nil
 	case "managed":
-		return NewManaged(dataDir, nil)
+		return NewManaged(dataDir, nil, opts...)
 	default:
 		return nil, fmt.Errorf("unknown -network mode %q (want none or managed)", mode)
 	}

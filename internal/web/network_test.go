@@ -4,11 +4,15 @@ import (
 	"context"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/emdioh/wa-transcriber/internal/config"
+	"github.com/emdioh/wa-transcriber/internal/logbuf"
 	"github.com/emdioh/wa-transcriber/internal/netmgr"
+	"github.com/emdioh/wa-transcriber/internal/status"
 )
 
 type fakeNet struct {
@@ -255,5 +259,73 @@ func TestNetworkConnectOpenNetwork(t *testing.T) {
 	})
 	if !strings.Contains(body, "at least 8") {
 		t.Fatalf("secured network with empty passphrase accepted: %s", body)
+	}
+}
+
+// wifiStatusNet delegates everything to a real managed netmgr.Manager while
+// reporting a deterministic WiFi interface so tests do not depend on host sysfs.
+type wifiStatusNet struct {
+	netmgr.Manager
+}
+
+func (wifiStatusNet) Status() netmgr.Status {
+	return netmgr.Status{
+		Interfaces: []netmgr.Interface{
+			{Name: "wlan0", Kind: netmgr.KindWiFi, State: netmgr.StateUp},
+		},
+	}
+}
+
+func TestNetworkPolicyPersistsAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	startServer := func() (*harness, *config.Store) {
+		cfg, err := config.Open(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nm, err := netmgr.NewManaged(dir, nil, netmgr.WithConfigStore(cfg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := &harness{
+			t:    t,
+			cfg:  cfg,
+			st:   status.New(time.Now()),
+			wa:   &fakeWA{},
+			logs: logbuf.New(1<<16, nil),
+			env:  map[string]string{},
+		}
+		s := New(Options{
+			Config: cfg, Status: h.st, Logs: h.logs, WA: h.wa,
+			Getenv:  func(k string) string { return h.env[k] },
+			Network: wifiStatusNet{nm}, NetworkManaged: true,
+			Version: "test",
+		})
+		h.srv = httptest.NewServer(s.Handler())
+		t.Cleanup(h.srv.Close)
+		h.c = h.newClient()
+		return h, cfg
+	}
+
+	// First boot: set up password and change AP policy to "never".
+	h1, _ := startServer()
+	h1.setup()
+	_, _, body := h1.post(h1.c, "/network/policy", url.Values{"policy": {"never"}})
+	if !strings.Contains(body, "never") {
+		t.Fatalf("policy save failed: %s", body)
+	}
+	h1.srv.Close()
+
+	// Simulated restart: fresh config.Store, fresh netmgr.NewManaged, fresh web.Server.
+	h2, _ := startServer()
+	_, path, _ := h2.post(h2.c, "/login", url.Values{"password": {"correct horse"}})
+	if path != "/" {
+		t.Fatalf("login after restart landed on %s", path)
+	}
+	_, _, body = h2.get(h2.c, "/network")
+	if !strings.Contains(body, `<option value="never" selected>`) {
+		t.Fatalf("saved AP policy not selected after restart:\n%s", body)
 	}
 }

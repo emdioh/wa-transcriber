@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emdioh/wa-transcriber/internal/config"
 	"github.com/emdioh/wa-transcriber/internal/status"
 )
 
@@ -485,5 +486,60 @@ func TestManagedAPProbeErrorDefaultsToCapable(t *testing.T) {
 	m.step(context.Background())
 	if !strings.Contains(strings.Join(run.snapshot(), "\n"), "hostapd ") {
 		t.Fatalf("hostapd not started when probe failed: %v", run.snapshot())
+	}
+}
+
+func TestManagedAPPolicyPersistsAcrossRestarts(t *testing.T) {
+	dataDir := t.TempDir()
+	cfgPath := filepath.Join(dataDir, "config.json")
+
+	// Start fresh: default policy is auto.
+	cfg1, err := config.Open(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := NewManaged(dataDir, testLogger(), WithConfigStore(cfg1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m1.APPolicy(); got != APAuto {
+		t.Fatalf("initial APPolicy = %q, want auto", got)
+	}
+
+	// Change policy to never and confirm config.json was updated.
+	if err := m1.SetAPPolicy(APNever); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg1.Get().APPolicy; got != config.APPolicyNever {
+		t.Fatalf("cfg1.APPolicy = %q, want never", got)
+	}
+
+	// Simulate restart: reopen config.json and construct a fresh managed instance.
+	cfg2, err := config.Open(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := NewManaged(dataDir, testLogger(), WithConfigStore(cfg2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m2.APPolicy(); got != APNever {
+		t.Fatalf("after restart APPolicy = %q, want never", got)
+	}
+
+	// Change to always and verify a third start picks it up too.
+	if err := m2.SetAPPolicy(APAlways); err != nil {
+		t.Fatal(err)
+	}
+	cfg3, err := config.Open(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3, err := NewManaged(dataDir, testLogger(), WithConfigStore(cfg3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m3.APPolicy(); got != APAlways {
+		t.Fatalf("after second restart APPolicy = %q, want always", got)
 	}
 }

@@ -221,3 +221,77 @@ func TestNormalizeUpdateCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestAPPolicyPersistAndReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get().APPolicy; got != "" {
+		t.Fatalf("default APPolicy = %q, want empty", got)
+	}
+	// Empty default is omitted on disk.
+	if err := s.Update(func(c *Config) { c.PublicURL = "http://x" }); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "ap_policy") {
+		t.Fatalf("empty ap_policy written to file:\n%s", data)
+	}
+	// Saving a policy persists and reloads across Open.
+	for _, policy := range []string{APPolicyNever, APPolicyAlways, APPolicyAuto} {
+		if err := s.Update(func(c *Config) { c.APPolicy = policy }); err != nil {
+			t.Fatal(err)
+		}
+		again, err := Open(path)
+		if err != nil {
+			t.Fatalf("reload %q: %v", policy, err)
+		}
+		if got := again.Get().APPolicy; got != policy {
+			t.Fatalf("reloaded APPolicy = %q, want %q", got, policy)
+		}
+	}
+	if err := s.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get().APPolicy; got != "" {
+		t.Fatalf("after reset APPolicy = %q, want empty", got)
+	}
+}
+
+func TestAPPolicyValidation(t *testing.T) {
+	for _, valid := range []string{"", APPolicyAuto, APPolicyAlways, APPolicyNever} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(`{"ap_policy":"`+valid+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err != nil {
+			t.Fatalf("ap_policy=%q rejected: %v", valid, err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"ap_policy":"sometimes"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "ap_policy") {
+		t.Fatalf("unknown ap_policy accepted: %v", err)
+	}
+}
+
+func TestNormalizeAPPolicy(t *testing.T) {
+	for in, want := range map[string]string{
+		"":       APPolicyAuto,
+		"auto":   APPolicyAuto,
+		"always": APPolicyAlways,
+		"never":  APPolicyNever,
+		"Always": APPolicyAuto,
+	} {
+		if got := NormalizeAPPolicy(in); got != want {
+			t.Errorf("NormalizeAPPolicy(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
