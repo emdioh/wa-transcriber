@@ -1,6 +1,7 @@
 // Package netops implements pure-Go Linux network operations (RTNETLINK link,
 // address, and route management, AF_PACKET RFC 5227 ARP probing, and nl80211
-// station counting) without shelling out to ip, arping, or iw.
+// station counting and AP-mode capability probing) without shelling out to
+// ip, arping, or iw.
 package netops
 
 import (
@@ -33,6 +34,9 @@ type Ops interface {
 	ARPProbe(ctx context.Context, ifname string, mac net.HardwareAddr, ip net.IP) (inUse bool, err error)
 	// StationCount returns the number of WiFi clients associated with AP ifname.
 	StationCount(ifname string) (int, error)
+	// SupportsAP reports whether the wiphy backing ifname advertises AP
+	// interface mode (NL80211_IFTYPE_AP) via nl80211.
+	SupportsAP(ifname string) (bool, error)
 }
 
 // Default returns the native Ops implementation for the current platform

@@ -568,3 +568,141 @@ func TestNL80211StationDumpEncodeAndCount(t *testing.T) {
 		t.Fatalf("error dump = (done=%v errno=%d err=%v), want (true, 19, nil)", done, errno, err)
 	}
 }
+
+func makeNLAttr(attrType uint16, val []byte) []byte {
+	rawLen := rtaHdrLen + len(val)
+	alignedLen := align4(rawLen)
+	buf := make([]byte, alignedLen)
+	binary.NativeEndian.PutUint16(buf[0:2], uint16(rawLen))
+	binary.NativeEndian.PutUint16(buf[2:4], attrType)
+	copy(buf[rtaHdrLen:rawLen], val)
+	return buf
+}
+
+func makeSupportedIftypesPayload(nestedFlag uint16, iftypes ...uint16) []byte {
+	var nested []byte
+	for _, it := range iftypes {
+		nested = append(nested, makeNLAttr(it, nil)...)
+	}
+	return makeNLAttr(nl80211AttrSupportedIftypes|nestedFlag, nested)
+}
+
+func TestParseWiphySupportsAP(t *testing.T) {
+	const nlaFNested uint16 = 0x8000
+
+	apPayload := append(
+		makeNLAttr(nl80211AttrIfindex, []byte{3, 0, 0, 0}),
+		makeSupportedIftypesPayload(0, nl80211IftypeStation, nl80211IftypeAP, nl80211IftypeAPVLAN, nl80211IftypeMonitor)...,
+	)
+	apNestedFlagPayload := makeSupportedIftypesPayload(nlaFNested, nl80211IftypeStation, nl80211IftypeAP)
+	stationOnlyPayload := append(
+		makeNLAttr(nl80211AttrIfindex, []byte{3, 0, 0, 0}),
+		makeSupportedIftypesPayload(0, nl80211IftypeStation, nl80211IftypeMonitor)...,
+	)
+	apVlanOnlyPayload := makeSupportedIftypesPayload(0, nl80211IftypeStation, nl80211IftypeAPVLAN)
+	missingAttrPayload := makeNLAttr(nl80211AttrIfindex, []byte{3, 0, 0, 0})
+
+	cases := []struct {
+		name        string
+		payload     []byte
+		wantSupport bool
+		wantFound   bool
+	}{
+		{"AP present", apPayload, true, true},
+		{"AP present with NLA_F_NESTED", apNestedFlagPayload, true, true},
+		{"STATION+MONITOR only (rtl8xxxu)", stationOnlyPayload, false, true},
+		{"AP_VLAN without AP", apVlanOnlyPayload, false, true},
+		{"missing SUPPORTED_IFTYPES attr", missingAttrPayload, false, false},
+		{"empty payload", nil, false, false},
+		{"truncated nested attr", makeNLAttr(nl80211AttrSupportedIftypes, []byte{0xff, 0x00, 0x03, 0x00}), false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSupport, gotFound := parseWiphySupportsAP(tc.payload)
+			if gotSupport != tc.wantSupport || gotFound != tc.wantFound {
+				t.Errorf("parseWiphySupportsAP = (%v, %v), want (%v, %v)", gotSupport, gotFound, tc.wantSupport, tc.wantFound)
+			}
+		})
+	}
+}
+
+func TestNL80211GetWiphyEncodeAndParse(t *testing.T) {
+	const famID uint16 = 31
+	const seq uint32 = 22
+
+	req := encodeNL80211GetWiphy(famID, 5, seq)
+	msgs, err := parseNLMessages(req)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("parseNLMessages(req): msgs=%d err=%v", len(msgs), err)
+	}
+	if msgs[0].Header.Type != famID || msgs[0].Header.Flags != (nlmFRequest|nlmFDump) || msgs[0].Header.Seq != seq {
+		t.Fatalf("unexpected header: %+v", msgs[0].Header)
+	}
+	if msgs[0].Data[0] != nl80211CmdGetWiphy {
+		t.Fatalf("genl cmd = %d, want %d", msgs[0].Data[0], nl80211CmdGetWiphy)
+	}
+	attrs, err := parseNLAttrs(msgs[0].Data[genlHdrLen:])
+	if err != nil || len(attrs) != 2 {
+		t.Fatalf("unexpected attrs: %+v err=%v", attrs, err)
+	}
+	if attrs[0].Type != nl80211AttrIfindex || binary.NativeEndian.Uint32(attrs[0].Value) != 5 {
+		t.Fatalf("attr[0] = %+v, want ifindex=5", attrs[0])
+	}
+	if attrs[1].Type != nl80211AttrSplitWiphyDump || len(attrs[1].Value) != 0 {
+		t.Fatalf("attr[1] = %+v, want empty SPLIT_WIPHY_DUMP flag", attrs[1])
+	}
+
+	// Split multipart dump: part 1 has SUPPORTED_IFTYPES (AP present), part 2 has other attrs, followed by NLMSG_DONE.
+	part1 := newNLBuilder(famID, nlmFMulti, seq, genlHdrLen)
+	part1.body()[0] = nl80211CmdNewWiphy
+	var nestedAP []byte
+	nestedAP = append(nestedAP, makeNLAttr(nl80211IftypeStation, nil)...)
+	nestedAP = append(nestedAP, makeNLAttr(nl80211IftypeAP, nil)...)
+	part1.addAttr(nl80211AttrSupportedIftypes, nestedAP)
+
+	part2 := newNLBuilder(famID, nlmFMulti, seq, genlHdrLen)
+	part2.body()[0] = nl80211CmdNewWiphy
+	part2.addAttrUint32(nl80211AttrIfindex, 5)
+
+	doneMsg := newNLBuilder(nlmsgDone, nlmFMulti, seq, 4)
+
+	var stream []byte
+	stream = append(stream, part1.bytes()...)
+	stream = append(stream, part2.bytes()...)
+	stream = append(stream, doneMsg.bytes()...)
+
+	parsed, err := parseNLMessages(stream)
+	if err != nil {
+		t.Fatalf("parseNLMessages: %v", err)
+	}
+	sup, found, done, errno, err := parseNL80211WiphyDump(parsed, famID, seq)
+	if err != nil || !done || errno != 0 || !found || !sup {
+		t.Fatalf("multipart AP dump = (sup=%v found=%v done=%v errno=%d err=%v), want (true, true, true, 0, nil)",
+			sup, found, done, errno, err)
+	}
+
+	// Non-multipart single reply (station-only rtl8xxxu).
+	single := newNLBuilder(famID, 0, seq, genlHdrLen)
+	single.body()[0] = nl80211CmdNewWiphy
+	var nestedSta []byte
+	nestedSta = append(nestedSta, makeNLAttr(nl80211IftypeStation, nil)...)
+	nestedSta = append(nestedSta, makeNLAttr(nl80211IftypeMonitor, nil)...)
+	single.addAttr(nl80211AttrSupportedIftypes, nestedSta)
+
+	singleParsed, err := parseNLMessages(single.bytes())
+	if err != nil {
+		t.Fatalf("parseNLMessages(single): %v", err)
+	}
+	sup, found, done, errno, err = parseNL80211WiphyDump(singleParsed, famID, seq)
+	if err != nil || !done || errno != 0 || !found || sup {
+		t.Fatalf("single station-only reply = (sup=%v found=%v done=%v errno=%d err=%v), want (false, true, true, 0, nil)",
+			sup, found, done, errno, err)
+	}
+
+	// Error response (ENODEV = 19).
+	errMsgs, _ := parseNLMessages(makeNLMsgError(seq, -19))
+	_, _, done, errno, err = parseNL80211WiphyDump(errMsgs, famID, seq)
+	if err != nil || !done || errno != 19 {
+		t.Fatalf("error wiphy dump = (done=%v errno=%d err=%v), want (true, 19, nil)", done, errno, err)
+	}
+}

@@ -1,7 +1,10 @@
 package netmgr
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -350,5 +353,137 @@ func TestManagedCarrierFlapKeepsEthernetAddress(t *testing.T) {
 	}
 	if len(run.snapshot()) != 0 {
 		t.Fatalf("ethernet exec'd external commands: %v", run.snapshot())
+	}
+}
+
+func TestManagedStationOnlyPhySkipsAPAndReportsReason(t *testing.T) {
+	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	ops.supportsAP = false
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, log)
+	m.base = testSysfs(t)
+	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
+	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+	m.now = func() time.Time { return time.Unix(1700000000, 0) }
+
+	if err := m.discover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range m.wifis {
+		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
+		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
+	}
+
+	// Status must carry the explanation.
+	st := m.Status()
+	if st.APUnavailableReason != apUnavailableReason {
+		t.Fatalf("APUnavailableReason = %q, want %q", st.APUnavailableReason, apUnavailableReason)
+	}
+
+	// Under both auto and always, hostapd and apsrv must never be started.
+	m.step(context.Background())
+	if err := m.SetAPPolicy(APAlways); err != nil {
+		t.Fatal(err)
+	}
+	m.step(context.Background())
+
+	opsCalls := strings.Join(ops.snapshot(), "\n")
+	if !strings.Contains(opsCalls, "supports ap wlan0") {
+		t.Fatalf("expected supports ap wlan0 probe; ops calls:\n%s", opsCalls)
+	}
+	for _, c := range run.snapshot() {
+		if strings.Contains(c, "hostapd") {
+			t.Fatalf("hostapd was called on a station-only phy: %v", run.snapshot())
+		}
+	}
+	if len(srv.snapshot()) != 0 {
+		t.Fatalf("apsrv started on station-only phy: %v", srv.snapshot())
+	}
+	if count := strings.Count(logBuf.String(), apUnavailableReason); count != 1 {
+		t.Fatalf("expected AP unavailable warning logged once, got %d:\n%s", count, logBuf.String())
+	}
+}
+
+func TestManagedAPCapablePhyStartsAP(t *testing.T) {
+	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	ops.supportsAP = true
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, log)
+	m.base = testSysfs(t)
+	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
+	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+	m.now = func() time.Time { return time.Unix(1700000000, 0) }
+
+	if err := m.discover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range m.wifis {
+		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
+		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
+	}
+
+	if got := m.Status().APUnavailableReason; got != "" {
+		t.Fatalf("APUnavailableReason = %q, want empty", got)
+	}
+	if strings.Contains(logBuf.String(), apUnavailableReason) {
+		t.Fatalf("unexpected AP unavailable warning:\n%s", logBuf.String())
+	}
+
+	m.step(context.Background())
+	if !strings.Contains(strings.Join(ops.snapshot(), "\n"), "supports ap wlan0") {
+		t.Fatalf("expected supports ap wlan0 probe; ops calls: %v", ops.snapshot())
+	}
+	if !strings.Contains(strings.Join(run.snapshot(), "\n"), "hostapd ") {
+		t.Fatalf("hostapd not started on AP-capable phy: %v", run.snapshot())
+	}
+}
+
+func TestManagedAPProbeErrorDefaultsToCapable(t *testing.T) {
+	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	ops.supportsAP = false
+	ops.supportsAPErr = errors.New("nl80211 unavailable")
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
+
+	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, testLogger())
+	m.base = testSysfs(t)
+	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
+	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+	m.now = func() time.Time { return time.Unix(1700000000, 0) }
+
+	if err := m.discover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range m.wifis {
+		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
+		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
+	}
+
+	if got := m.Status().APUnavailableReason; got != "" {
+		t.Fatalf("APUnavailableReason = %q, want empty on probe error", got)
+	}
+	m.step(context.Background())
+	if !strings.Contains(strings.Join(run.snapshot(), "\n"), "hostapd ") {
+		t.Fatalf("hostapd not started when probe failed: %v", run.snapshot())
 	}
 }

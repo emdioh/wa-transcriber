@@ -57,6 +57,63 @@ func (o *linuxOps) StationCount(ifname string) (int, error) {
 	}
 }
 
+func (o *linuxOps) SupportsAP(ifname string) (bool, error) {
+	iface, err := net.InterfaceByName(ifname)
+	if err != nil {
+		return false, fmt.Errorf("netops: supports AP %q: %w", ifname, err)
+	}
+
+	fd, err := openNetlinkSocket(unix.NETLINK_GENERIC)
+	if err != nil {
+		return false, fmt.Errorf("netops: supports AP %q: %w", ifname, err)
+	}
+	defer unix.Close(fd)
+
+	familyID, err := o.resolveGenlFamily(fd, nl80211FamilyName)
+	if err != nil {
+		return false, fmt.Errorf("netops: supports AP %q: resolve nl80211 family: %w", ifname, err)
+	}
+
+	seq := o.nextSeq()
+	req := encodeNL80211GetWiphy(familyID, iface.Index, seq)
+	if err := sendNetlink(fd, req); err != nil {
+		return false, fmt.Errorf("netops: supports AP %q: send GET_WIPHY: %w", ifname, err)
+	}
+
+	buf := make([]byte, 65536)
+	anyFound := false
+	anySupported := false
+	for {
+		n, err := recvNetlink(fd, buf)
+		if err != nil {
+			return false, fmt.Errorf("netops: supports AP %q: recv GET_WIPHY: %w", ifname, err)
+		}
+		msgs, err := parseNLMessages(buf[:n])
+		if err != nil {
+			return false, err
+		}
+		sup, found, done, errno, err := parseNL80211WiphyDump(msgs, familyID, seq)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			anyFound = true
+			if sup {
+				anySupported = true
+			}
+		}
+		if errno != 0 {
+			return false, fmt.Errorf("netops: supports AP %q: %w", ifname, unix.Errno(errno))
+		}
+		if done {
+			if !anyFound {
+				return false, fmt.Errorf("netops: supports AP %q: NL80211_ATTR_SUPPORTED_IFTYPES missing", ifname)
+			}
+			return anySupported, nil
+		}
+	}
+}
+
 func (o *linuxOps) resolveGenlFamily(fd int, name string) (uint16, error) {
 	seq := o.nextSeq()
 	req := encodeGenlGetFamily(name, seq)

@@ -96,17 +96,19 @@ func (f *fakeRunner) waitFor(t *testing.T, substr string) []string {
 var _ netops.Ops = (*fakeOps)(nil)
 
 type fakeOps struct {
-	mu           sync.Mutex
-	calls        []string
-	arpConflicts []bool
-	arpErrs      []error
-	stations     int
-	stationsErr  error
-	errs         map[string]error
+	mu            sync.Mutex
+	calls         []string
+	arpConflicts  []bool
+	arpErrs       []error
+	stations      int
+	stationsErr   error
+	supportsAP    bool
+	supportsAPErr error
+	errs          map[string]error
 }
 
 func newFakeOps() *fakeOps {
-	return &fakeOps{errs: map[string]error{}}
+	return &fakeOps{supportsAP: true, errs: map[string]error{}}
 }
 
 func (f *fakeOps) record(op, call string) error {
@@ -170,6 +172,13 @@ func (f *fakeOps) StationCount(ifname string) (int, error) {
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "station count "+ifname)
 	return f.stations, f.stationsErr
+}
+
+func (f *fakeOps) SupportsAP(ifname string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "supports ap "+ifname)
+	return f.supportsAP, f.supportsAPErr
 }
 
 func (f *fakeOps) snapshot() []string {

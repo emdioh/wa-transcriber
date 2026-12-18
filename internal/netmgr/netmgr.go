@@ -42,7 +42,8 @@ type Interface struct {
 
 // Status is the network manager's view of the device.
 type Status struct {
-	Interfaces []Interface
+	Interfaces          []Interface
+	APUnavailableReason string
 }
 
 // APPolicy controls when the setup access point is used (managed mode only).

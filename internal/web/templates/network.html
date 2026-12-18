@@ -87,6 +87,9 @@
 {{if .WiFi}}
 <section class="card">
   <h2>Setup access point</h2>
+  {{if .APUnavailableReason}}
+  <p>{{.APUnavailableReason}}</p>
+  {{else}}
   <form method="post" action="/network/policy">
     <label>When to use it
       <select name="policy">
@@ -97,6 +100,7 @@
     </label>
     <button>Save</button>
   </form>
+  {{end}}
 </section>
 {{end}}
 {{else}}

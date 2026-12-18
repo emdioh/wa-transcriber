@@ -25,3 +25,4 @@ func (unsupportedOps) ARPProbe(context.Context, string, net.HardwareAddr, net.IP
 	return false, ErrUnsupported
 }
 func (unsupportedOps) StationCount(string) (int, error) { return 0, ErrUnsupported }
+func (unsupportedOps) SupportsAP(string) (bool, error)  { return false, ErrUnsupported }

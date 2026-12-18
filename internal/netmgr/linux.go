@@ -58,13 +58,16 @@ type ethUnit struct {
 	lastSeen time.Time
 }
 
+const apUnavailableReason = "WiFi adapter cannot host an access point: use an RT5370 or MT7612U"
+
 type wifiUnit struct {
-	ifname  string
-	mac     net.HardwareAddr
-	client  *WifiClient
-	ap      *AP
-	state   wifiState
-	reached time.Time // when the current state began
+	ifname    string
+	mac       net.HardwareAddr
+	client    *WifiClient
+	ap        *AP
+	apCapable bool
+	state     wifiState
+	reached   time.Time // when the current state began
 }
 
 // NewManaged returns the managed manager. It needs root (it changes
@@ -198,13 +201,18 @@ func (m *managed) discover() error {
 			if m.startServer != nil {
 				ap.StartServer = m.startServer
 			}
+			apCapable := m.probeAPCapable(info.Name)
+			if !apCapable {
+				m.log.Warn(apUnavailableReason, "iface", info.Name)
+			}
 			m.mu.Lock()
 			m.wifis[info.Name] = &wifiUnit{
-				ifname: info.Name,
-				mac:    hw,
-				client: client,
-				ap:     ap,
-				state:  stateOff,
+				ifname:    info.Name,
+				mac:       hw,
+				client:    client,
+				ap:        ap,
+				apCapable: apCapable,
+				state:     stateOff,
 			}
 			m.mu.Unlock()
 		}
@@ -298,7 +306,7 @@ func (m *managed) stepWiFi(ctx context.Context, info InterfaceInfo) {
 		Paired:      m.paired(),
 		EthernetUp:  m.ethernetUp(),
 		Policy:      policy,
-		APAvailable: true,
+		APAvailable: u.apCapable,
 	}
 	if m.store != nil {
 		in.Saved = len(m.store.List())
@@ -388,6 +396,8 @@ func (m *managed) Status() Status {
 	}
 	addrs := m.addrs()
 	var out Status
+	hasWiFi := false
+	anyAPCapable := false
 	for _, info := range ifaces {
 		ifc := Interface{Name: info.Name, Kind: info.Kind, State: StateDown}
 		for _, a := range addrs {
@@ -398,6 +408,10 @@ func (m *managed) Status() Status {
 		}
 		m.mu.Lock()
 		if u := m.wifis[info.Name]; u != nil {
+			hasWiFi = true
+			if u.apCapable {
+				anyAPCapable = true
+			}
 			ifc.SSID = u.currentSSID()
 			if u.state == stateAP {
 				ifc.APClients = u.ap.stations()
@@ -406,6 +420,9 @@ func (m *managed) Status() Status {
 		}
 		m.mu.Unlock()
 		out.Interfaces = append(out.Interfaces, ifc)
+	}
+	if hasWiFi && !anyAPCapable {
+		out.APUnavailableReason = apUnavailableReason
 	}
 	return out
 }
@@ -522,4 +539,18 @@ func (a *AP) stations() int {
 		return 0
 	}
 	return n
+}
+
+// probeAPCapable checks whether ifname's wiphy advertises AP interface mode
+// via nl80211. If probing fails (e.g. non-Linux or missing interface), it
+// defaults to true so errors do not falsely suppress the setup AP.
+func (m *managed) probeAPCapable(ifname string) bool {
+	if m.ops == nil {
+		return true
+	}
+	supported, err := m.ops.SupportsAP(ifname)
+	if err != nil {
+		return true
+	}
+	return supported
 }

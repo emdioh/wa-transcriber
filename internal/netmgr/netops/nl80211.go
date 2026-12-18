@@ -15,10 +15,18 @@ const (
 	ctrlAttrFamilyID  = 1
 	ctrlAttrFamilyNam = 2
 
-	nl80211FamilyName    = "nl80211"
-	nl80211CmdGetStation = 17
-	nl80211CmdNewStation = 19
-	nl80211AttrIfindex   = 3
+	nl80211FamilyName           = "nl80211"
+	nl80211CmdGetWiphy          = 1
+	nl80211CmdNewWiphy          = 3
+	nl80211CmdGetStation        = 17
+	nl80211CmdNewStation        = 19
+	nl80211AttrIfindex          = 3
+	nl80211AttrSupportedIftypes = 32
+	nl80211AttrSplitWiphyDump   = 174
+	nl80211IftypeStation        = 2
+	nl80211IftypeAP             = 3
+	nl80211IftypeAPVLAN         = 4
+	nl80211IftypeMonitor        = 6
 )
 
 // encodeGenlGetFamily encodes a CTRL_CMD_GETFAMILY request for familyName.
@@ -133,4 +141,94 @@ func parseNL80211StationDump(msgs []nlMsg, familyID uint16, seq uint32) (count i
 		}
 	}
 	return count, false, 0, nil
+}
+
+// encodeNL80211GetWiphy encodes an NL80211_CMD_GET_WIPHY dump request
+// filtered to ifindex with NL80211_ATTR_SPLIT_WIPHY_DUMP so wiphys with
+// large capability payloads (such as dual-band MT7612U adapters) do not
+// exceed a single netlink skb.
+func encodeNL80211GetWiphy(familyID uint16, ifindex int, seq uint32) []byte {
+	b := newNLBuilder(familyID, nlmFRequest|nlmFDump, seq, genlHdrLen)
+	body := b.body()
+	body[0] = nl80211CmdGetWiphy
+	body[1] = 0 // version
+	// body[2:4] = reserved (0)
+	b.addAttrUint32(nl80211AttrIfindex, uint32(ifindex))
+	b.addAttr(nl80211AttrSplitWiphyDump, nil)
+	return b.bytes()
+}
+
+// parseWiphySupportsAP inspects the nl80211 attribute payload of an
+// NL80211_CMD_NEW_WIPHY message (bytes following the 4-byte genlmsghdr).
+// It returns found=true when NL80211_ATTR_SUPPORTED_IFTYPES is present and
+// supported=true when NL80211_IFTYPE_AP is listed among its nested attributes.
+func parseWiphySupportsAP(payload []byte) (supported bool, found bool) {
+	attrs, err := parseNLAttrs(payload)
+	if err != nil {
+		return false, false
+	}
+	for _, a := range attrs {
+		if a.Type != nl80211AttrSupportedIftypes {
+			continue
+		}
+		iftypes, err := parseNLAttrs(a.Value)
+		if err != nil {
+			return false, false
+		}
+		for _, it := range iftypes {
+			if it.Type == nl80211IftypeAP {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	return false, false
+}
+
+// parseNL80211WiphyDump scans Netlink messages from an NL80211_CMD_GET_WIPHY
+// response matching familyID and seq, extracting NL80211_ATTR_SUPPORTED_IFTYPES
+// across multipart split-wiphy replies.
+func parseNL80211WiphyDump(msgs []nlMsg, familyID uint16, seq uint32) (supported bool, found bool, done bool, errno int, err error) {
+	for _, m := range msgs {
+		if m.Header.Seq != seq {
+			continue
+		}
+		switch m.Header.Type {
+		case nlmsgNoop:
+			continue
+		case nlmsgError:
+			code, err := parseNLMsgError(m.Data)
+			if err != nil {
+				return supported, found, true, 0, err
+			}
+			return supported, found, true, code, nil
+		case nlmsgDone:
+			if len(m.Data) >= nlmsgErrLen {
+				code, err := parseNLMsgError(m.Data)
+				if err != nil {
+					return supported, found, true, 0, err
+				}
+				if code != 0 {
+					return supported, found, true, code, nil
+				}
+			}
+			return supported, found, true, 0, nil
+		case familyID:
+			if len(m.Data) < genlHdrLen {
+				return supported, found, false, 0, fmt.Errorf("netops: truncated nl80211 genlmsghdr (%d bytes)", len(m.Data))
+			}
+			if m.Data[0] == nl80211CmdNewWiphy {
+				if sup, ok := parseWiphySupportsAP(m.Data[genlHdrLen:]); ok {
+					found = true
+					if sup {
+						supported = true
+					}
+				}
+			}
+			if m.Header.Flags&nlmFMulti == 0 {
+				return supported, found, true, 0, nil
+			}
+		}
+	}
+	return supported, found, false, 0, nil
 }
