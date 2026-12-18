@@ -158,7 +158,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	nm, err := netmgr.NewWithData(*networkMode, *dataDir)
+	nm, err := netmgr.NewWithData(*networkMode, *dataDir, netmgr.WithConfigStore(cfg))
 	if err != nil {
 		return err
 	}

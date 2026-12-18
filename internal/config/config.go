@@ -30,6 +30,8 @@ type Config struct {
 	// UpdateAuto installs a found update without asking (still behind the
 	// health gate and never while a note is queued or transcribing).
 	UpdateAuto bool `json:"update_auto,omitempty"`
+	// APPolicy controls when the setup access point runs: auto, always or never.
+	APPolicy string `json:"ap_policy,omitempty"`
 }
 
 // DefaultLanguage is used when Language is empty or unknown.
@@ -43,6 +45,16 @@ const (
 
 // UpdateChecks are the supported values of Config.UpdateCheck.
 var UpdateChecks = []string{UpdateCheckOff, UpdateCheckDaily}
+
+// Setup access point policies, in menu order. Empty/unknown means auto.
+const (
+	APPolicyAuto   = "auto"
+	APPolicyAlways = "always"
+	APPolicyNever  = "never"
+)
+
+// APPolicies are the supported values of Config.APPolicy.
+var APPolicies = []string{APPolicyAuto, APPolicyAlways, APPolicyNever}
 
 // Languages are the supported bot reply languages, in menu order.
 var Languages = []string{"en", "it"}
@@ -66,6 +78,17 @@ func NormalizeUpdateCheck(check string) string {
 		}
 	}
 	return UpdateCheckOff
+}
+
+// NormalizeAPPolicy returns policy when supported, APPolicyAuto otherwise, so
+// an empty field (existing config.json files) means auto.
+func NormalizeAPPolicy(policy string) string {
+	for _, p := range APPolicies {
+		if policy == p {
+			return policy
+		}
+	}
+	return APPolicyAuto
 }
 
 // Transcription settings.
@@ -194,6 +217,9 @@ func Open(path string) (*Store, error) {
 	}
 	if s.cur.UpdateCheck != "" && NormalizeUpdateCheck(s.cur.UpdateCheck) != s.cur.UpdateCheck {
 		return nil, fmt.Errorf("parse %s: unknown update_check %q (off or daily)", path, s.cur.UpdateCheck)
+	}
+	if s.cur.APPolicy != "" && NormalizeAPPolicy(s.cur.APPolicy) != s.cur.APPolicy {
+		return nil, fmt.Errorf("parse %s: unknown ap_policy %q (auto, always or never)", path, s.cur.APPolicy)
 	}
 	return s, nil
 }

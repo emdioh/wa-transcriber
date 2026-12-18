@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/emdioh/wa-transcriber/internal/config"
 	"github.com/emdioh/wa-transcriber/internal/netmgr/mdns"
 	"github.com/emdioh/wa-transcriber/internal/status"
 )
@@ -34,12 +35,13 @@ type managed struct {
 	timer        func(time.Duration) <-chan time.Time
 	now          func() time.Time
 
-	mu       sync.Mutex
-	policy   APPolicy
-	eths     map[string]*ethUnit
-	wifis    map[string]*wifiUnit
-	scanNets []Network
-	scanAt   time.Time
+	mu         sync.Mutex
+	policy     APPolicy
+	savePolicy func(APPolicy) error
+	eths       map[string]*ethUnit
+	wifis      map[string]*wifiUnit
+	scanNets   []Network
+	scanAt     time.Time
 }
 
 type ethUnit struct {
@@ -68,14 +70,39 @@ type wifiUnit struct {
 	reached   time.Time // when the current state began
 }
 
+// ManagedOption configures NewManaged.
+type ManagedOption func(*managed)
+
+// WithConfigStore loads the setup-AP policy from cfg at startup and persists
+// updates from SetAPPolicy back to config.json atomically.
+func WithConfigStore(cfg *config.Store) ManagedOption {
+	return func(m *managed) {
+		if cfg == nil {
+			return
+		}
+		m.policy = APPolicy(config.NormalizeAPPolicy(cfg.Get().APPolicy))
+		m.savePolicy = func(p APPolicy) error {
+			return cfg.Update(func(c *config.Config) {
+				c.APPolicy = string(p)
+			})
+		}
+	}
+}
+
 // NewManaged returns the managed manager. It needs root (it changes
 // interfaces and binds ports 53/67).
-func NewManaged(dataDir string, log *slog.Logger) (Manager, error) {
-	store, err := OpenWifiStore(dataDir + "/wifi.json")
+func NewManaged(dataDir string, log *slog.Logger, opts ...ManagedOption) (Manager, error) {
+	store, err := OpenWifiStore(filepath.Join(dataDir, "wifi.json"))
 	if err != nil {
 		return nil, err
 	}
-	return newManaged(store, status.Addresses, func() bool { return true }, log), nil
+	m := newManaged(store, status.Addresses, func() bool { return true }, log)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m, nil
 }
 
 // newManaged is the constructor used by tests (fully injectable).
@@ -478,8 +505,13 @@ func (m *managed) SetAPPolicy(p APPolicy) error {
 		return fmt.Errorf("unknown AP policy %q", p)
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.savePolicy != nil {
+		if err := m.savePolicy(p); err != nil {
+			return err
+		}
+	}
 	m.policy = p
-	m.mu.Unlock()
 	return nil
 }
 
