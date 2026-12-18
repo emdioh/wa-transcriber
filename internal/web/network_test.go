@@ -12,19 +12,25 @@ import (
 )
 
 type fakeNet struct {
-	interfaces []netmgr.Interface
-	nets       []netmgr.Network
-	saved      []netmgr.SavedNetwork
-	policy     netmgr.APPolicy
-	apMode     bool
-	scanErr    error
-	saveErr    error
-	savedCalls []string
-	forgotten  []string
+	interfaces          []netmgr.Interface
+	apUnavailableReason string
+	nets                []netmgr.Network
+	saved               []netmgr.SavedNetwork
+	policy              netmgr.APPolicy
+	apMode              bool
+	scanErr             error
+	saveErr             error
+	savedCalls          []string
+	forgotten           []string
 }
 
 func (f *fakeNet) Start(context.Context) error { return nil }
-func (f *fakeNet) Status() netmgr.Status       { return netmgr.Status{Interfaces: f.interfaces} }
+func (f *fakeNet) Status() netmgr.Status {
+	return netmgr.Status{
+		Interfaces:          f.interfaces,
+		APUnavailableReason: f.apUnavailableReason,
+	}
+}
 func (f *fakeNet) Scan(context.Context) ([]netmgr.Network, error) {
 	return f.nets, f.scanErr
 }
@@ -198,5 +204,20 @@ func TestNetworkPageWithoutManager(t *testing.T) {
 	_, _, body := h.get(h.c, "/network")
 	if !strings.Contains(body, "managed by the host") {
 		t.Fatalf("mode-none message missing: %s", body)
+	}
+}
+
+func TestNetworkPageShowsAPUnavailableReason(t *testing.T) {
+	h, nm := newNetHarness(t)
+	nm.interfaces = []netmgr.Interface{
+		{Name: "wlan0", Kind: netmgr.KindWiFi, State: netmgr.StateUp},
+	}
+	nm.apUnavailableReason = "WiFi adapter cannot host an access point: use an RT5370 or MT7612U"
+	_, _, body := h.get(h.c, "/network")
+	if !strings.Contains(body, nm.apUnavailableReason) {
+		t.Fatalf("AP unavailable explanation missing: %s", body)
+	}
+	if strings.Contains(body, "/network/policy") {
+		t.Fatalf("AP policy form shown when AP is unavailable: %s", body)
 	}
 }

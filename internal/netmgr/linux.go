@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,13 +56,16 @@ type ethUnit struct {
 	lastSeen time.Time
 }
 
+const apUnavailableReason = "WiFi adapter cannot host an access point: use an RT5370 or MT7612U"
+
 type wifiUnit struct {
-	ifname  string
-	mac     net.HardwareAddr
-	client  *WifiClient
-	ap      *AP
-	state   wifiState
-	reached time.Time // when the current state began
+	ifname    string
+	mac       net.HardwareAddr
+	client    *WifiClient
+	ap        *AP
+	apCapable bool
+	state     wifiState
+	reached   time.Time // when the current state began
 }
 
 // NewManaged returns the managed manager. It needs root (it changes
@@ -177,13 +183,18 @@ func (m *managed) discover() error {
 			m.eths[info.Name] = &ethUnit{dev: NewEthernet(info.Name, hw, m.run, m.log)}
 			m.mu.Unlock()
 		case KindWiFi:
+			apCapable := m.probeAPCapable(info.Name)
+			if !apCapable {
+				m.log.Warn(apUnavailableReason, "iface", info.Name)
+			}
 			m.mu.Lock()
 			m.wifis[info.Name] = &wifiUnit{
-				ifname: info.Name,
-				mac:    hw,
-				client: NewWifiClient(info.Name, m.run, m.store, m.log),
-				ap:     NewAP(info.Name, hw, m.run, m.log),
-				state:  stateOff,
+				ifname:    info.Name,
+				mac:       hw,
+				client:    NewWifiClient(info.Name, m.run, m.store, m.log),
+				ap:        NewAP(info.Name, hw, m.run, m.log),
+				apCapable: apCapable,
+				state:     stateOff,
 			}
 			m.mu.Unlock()
 		}
@@ -277,7 +288,7 @@ func (m *managed) stepWiFi(ctx context.Context, info InterfaceInfo) {
 		Paired:      m.paired(),
 		EthernetUp:  m.ethernetUp(),
 		Policy:      policy,
-		APAvailable: true,
+		APAvailable: u.apCapable,
 	}
 	if m.store != nil {
 		in.Saved = len(m.store.List())
@@ -366,6 +377,8 @@ func (m *managed) Status() Status {
 	}
 	addrs := m.addrs()
 	var out Status
+	hasWiFi := false
+	anyAPCapable := false
 	for _, info := range ifaces {
 		ifc := Interface{Name: info.Name, Kind: info.Kind, State: StateDown}
 		for _, a := range addrs {
@@ -376,6 +389,10 @@ func (m *managed) Status() Status {
 		}
 		m.mu.Lock()
 		if u := m.wifis[info.Name]; u != nil {
+			hasWiFi = true
+			if u.apCapable {
+				anyAPCapable = true
+			}
 			ifc.SSID = u.currentSSID()
 			if u.state == stateAP {
 				ifc.APClients = u.ap.stations()
@@ -384,6 +401,9 @@ func (m *managed) Status() Status {
 		}
 		m.mu.Unlock()
 		out.Interfaces = append(out.Interfaces, ifc)
+	}
+	if hasWiFi && !anyAPCapable {
+		out.APUnavailableReason = apUnavailableReason
 	}
 	return out
 }
@@ -505,4 +525,80 @@ func (a *AP) stations() int {
 		return 0
 	}
 	return n
+}
+
+// probeAPCapable checks whether ifname's wiphy advertises AP interface mode
+// via `iw phy <phy> info`. If the phy cannot be resolved or `iw` fails or
+// returns unrecognised output, it defaults to true so missing tooling does not
+// falsely suppress the setup AP.
+func (m *managed) probeAPCapable(ifname string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var phy string
+	if b, err := m.fsys.ReadFile(filepath.Join(m.base, ifname, "phy80211", "name")); err == nil {
+		phy = strings.TrimSpace(string(b))
+	}
+	if phy == "" {
+		out, err := m.run.Run(ctx, "iw", "dev", ifname, "info")
+		if err != nil {
+			return true
+		}
+		phy = parseWiphyName(out)
+		if phy == "" {
+			return true
+		}
+	}
+	out, err := m.run.Run(ctx, "iw", "phy", phy, "info")
+	if err != nil {
+		return true
+	}
+	supported, ok := parsePhySupportsAP(out)
+	if !ok {
+		return true
+	}
+	return supported
+}
+
+// parseWiphyName extracts the phy name (e.g. "phy0") from `iw dev <if> info`.
+func parseWiphyName(out []byte) string {
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "wiphy" {
+			if strings.HasPrefix(fields[1], "phy") {
+				return fields[1]
+			}
+			if _, err := strconv.Atoi(fields[1]); err == nil {
+				return "phy" + fields[1]
+			}
+		}
+	}
+	return ""
+}
+
+// parsePhySupportsAP parses `iw phy <phy> info` output and reports whether the
+// "Supported interface modes:" section lists "AP". ok is false when the
+// section is absent.
+func parsePhySupportsAP(out []byte) (supported, ok bool) {
+	inModes := false
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !inModes {
+			if trimmed == "Supported interface modes:" {
+				inModes = true
+			}
+			continue
+		}
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "*") {
+			break
+		}
+		mode := strings.TrimSpace(strings.TrimPrefix(trimmed, "*"))
+		if mode == "AP" {
+			return true, true
+		}
+	}
+	return false, inModes
 }

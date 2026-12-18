@@ -610,16 +610,17 @@ func describeJID(s string) string {
 // -- network ----------------------------------------------------------------
 
 type networkView struct {
-	Managed    bool
-	InAPMode   bool
-	Interfaces []netmgr.Interface
-	WiFi       []string // WiFi interface names: empty means no adapter
-	Scan       []netmgr.Network
-	ScanAge    string
-	Saved      []netmgr.SavedNetwork
-	Policy     string
-	Policies   []string
-	PublicURL  string
+	Managed             bool
+	InAPMode            bool
+	Interfaces          []netmgr.Interface
+	WiFi                []string // WiFi interface names: empty means no adapter
+	APUnavailableReason string
+	Scan                []netmgr.Network
+	ScanAge             string
+	Saved               []netmgr.SavedNetwork
+	Policy              string
+	Policies            []string
+	PublicURL           string
 }
 
 func (s *Server) networkPage(w http.ResponseWriter, r *http.Request) {
@@ -629,7 +630,9 @@ func (s *Server) networkPage(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case s.opts.Network != nil:
-		v.Interfaces = s.opts.Network.Status().Interfaces
+		st := s.opts.Network.Status()
+		v.Interfaces = st.Interfaces
+		v.APUnavailableReason = st.APUnavailableReason
 		v.InAPMode = s.opts.Network.InAPMode()
 		v.Saved = s.opts.Network.SavedNetworks()
 		v.Policy = string(s.opts.Network.APPolicy())

@@ -1,7 +1,9 @@
 package netmgr
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -269,5 +271,162 @@ func TestManagedCarrierFlapKeepsEthernetAddress(t *testing.T) {
 	}
 	if !strings.Contains(calls, "ip link set eth0 down") && strings.Count(calls, "udhcpc ") != 3 {
 		t.Fatalf("dhcp did not run on every carrier-up event:\n%s", calls)
+	}
+}
+
+const (
+	iwPhyStationOnly = `Wiphy phy0
+	wiphy index: 0
+	max # scan SSIDs: 4
+	Supported interface modes:
+		 * managed
+		 * monitor
+	Band 1:
+		Frequencies:
+			* 2412 MHz [1] (20.0 dBm)
+`
+	iwPhyAPCapable = `Wiphy phy0
+	wiphy index: 0
+	max # scan SSIDs: 4
+	Supported interface modes:
+		 * IBSS
+		 * managed
+		 * AP
+		 * AP/VLAN
+		 * monitor
+	Band 1:
+		Frequencies:
+			* 2412 MHz [1] (20.0 dBm)
+`
+	iwDevWlan0Info = `Interface wlan0
+	ifindex 3
+	wdev 0x1
+	addr 00:11:22:33:44:55
+	type managed
+	wiphy 0
+`
+)
+
+func TestParsePhySupportsAP(t *testing.T) {
+	cases := []struct {
+		name        string
+		out         string
+		wantSupport bool
+		wantOK      bool
+	}{
+		{"AP capable", iwPhyAPCapable, true, true},
+		{"station only (rtl8xxxu)", iwPhyStationOnly, false, true},
+		{"AP/VLAN without AP", "Supported interface modes:\n\t * managed\n\t * AP/VLAN\nBand 1:\n", false, true},
+		{"missing section", "Wiphy phy0\n\twiphy index: 0\n", false, false},
+		{"empty output", "", false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gotSupport, gotOK := parsePhySupportsAP([]byte(c.out))
+			if gotSupport != c.wantSupport || gotOK != c.wantOK {
+				t.Errorf("parsePhySupportsAP = (%v, %v), want (%v, %v)", gotSupport, gotOK, c.wantSupport, c.wantOK)
+			}
+		})
+	}
+}
+
+func TestParseWiphyName(t *testing.T) {
+	if got := parseWiphyName([]byte(iwDevWlan0Info)); got != "phy0" {
+		t.Fatalf("parseWiphyName = %q, want phy0", got)
+	}
+	if got := parseWiphyName([]byte("\twiphy phy2\n")); got != "phy2" {
+		t.Fatalf("parseWiphyName = %q, want phy2", got)
+	}
+	if got := parseWiphyName([]byte("Interface wlan0\n")); got != "" {
+		t.Fatalf("parseWiphyName = %q, want empty", got)
+	}
+}
+
+func TestManagedStationOnlyPhySkipsAPAndReportsReason(t *testing.T) {
+	base := testSysfs(t)
+	if err := os.WriteFile(filepath.Join(base, "wlan0", "phy80211", "name"), []byte("phy0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := newFakeRunner(nil)
+	run.outputs["iw"] = []string{iwPhyStationOnly}
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, log)
+	m.base = base
+	m.run = run
+	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+	m.now = func() time.Time { return time.Unix(1700000000, 0) }
+
+	if err := m.discover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range m.wifis {
+		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
+		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
+	}
+
+	// Status must carry the explanation.
+	st := m.Status()
+	if st.APUnavailableReason != apUnavailableReason {
+		t.Fatalf("APUnavailableReason = %q, want %q", st.APUnavailableReason, apUnavailableReason)
+	}
+
+	// Under both auto and always, hostapd must never be called.
+	m.step(context.Background())
+	if err := m.SetAPPolicy(APAlways); err != nil {
+		t.Fatal(err)
+	}
+	m.step(context.Background())
+
+	calls := run.snapshot()
+	if !strings.Contains(strings.Join(calls, "\n"), "iw phy phy0 info") {
+		t.Fatalf("expected iw phy phy0 info probe; calls: %v", calls)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "hostapd") {
+			t.Fatalf("hostapd was called on a station-only phy: %v", calls)
+		}
+	}
+	if count := strings.Count(logBuf.String(), apUnavailableReason); count != 1 {
+		t.Fatalf("expected AP unavailable warning logged once, got %d:\n%s", count, logBuf.String())
+	}
+}
+
+func TestManagedAPCapablePhyViaIWDevFallbackStartsAP(t *testing.T) {
+	base := testSysfs(t) // no phy80211/name -> falls back to `iw dev wlan0 info`
+	run := newFakeRunner(nil)
+	run.outputs["iw"] = []string{iwDevWlan0Info, iwPhyAPCapable}
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, log)
+	m.base = base
+	m.run = run
+	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+	m.now = func() time.Time { return time.Unix(1700000000, 0) }
+
+	if err := m.discover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range m.wifis {
+		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
+		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
+	}
+
+	if got := m.Status().APUnavailableReason; got != "" {
+		t.Fatalf("APUnavailableReason = %q, want empty", got)
+	}
+	if strings.Contains(logBuf.String(), apUnavailableReason) {
+		t.Fatalf("unexpected AP unavailable warning:\n%s", logBuf.String())
+	}
+
+	m.step(context.Background())
+	calls := strings.Join(run.snapshot(), "\n")
+	if !strings.Contains(calls, "iw dev wlan0 info") || !strings.Contains(calls, "iw phy phy0 info") {
+		t.Fatalf("expected iw dev + iw phy probe:\n%s", calls)
+	}
+	if !strings.Contains(calls, "hostapd ") {
+		t.Fatalf("hostapd not started on AP-capable phy:\n%s", calls)
 	}
 }
