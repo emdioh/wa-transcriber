@@ -52,6 +52,12 @@ type ImageStatus struct {
 	RollbackTo  string
 	// LastFailure is the one-line record of an automatic fallback.
 	LastFailure string
+	// Running, Phase, DoneBytes and TotalBytes report an in-flight install so
+	// a reloaded page or second tab shows live download/verification progress.
+	Running    bool
+	Phase      string // "downloading", "writing", "verifying"
+	DoneBytes  int64
+	TotalBytes int64
 }
 
 // ImageUpdater is what the System page needs from the image service. Install
@@ -73,6 +79,12 @@ type imageView struct {
 	Status     ImageStatus
 	Size       string // the image size, "184 MB"
 	ReloadSecs int
+	// While an install runs: phase, bytes and percentage, matching flashView.
+	Phase      string
+	Progress   string // "92 MB / 184 MB"
+	Percent    int
+	HasPercent bool
+	Refreshing bool
 }
 
 // imagePageView returns the card, or false when there is no image service.
@@ -84,7 +96,16 @@ func (s *Server) imagePageView(ctx context.Context) (*imageView, bool) {
 	if !st.Enabled {
 		return nil, false
 	}
-	return &imageView{Status: st, Size: sizeText(st.ImageSize), ReloadSecs: updateReloadSeconds}, true
+	v := &imageView{
+		Status:     st,
+		Size:       sizeText(st.ImageSize),
+		ReloadSecs: updateReloadSeconds,
+		Refreshing: st.Running,
+	}
+	if st.Running {
+		v.Phase, v.Progress, v.Percent, v.HasPercent = formatProgress(st.Phase, st.DoneBytes, st.TotalBytes)
+	}
+	return v, true
 }
 
 // sizeText renders a byte count the way the cards do: "184 MB", "" for zero.
@@ -109,10 +130,14 @@ func (s *Server) imageAction(w http.ResponseWriter, r *http.Request, what, name 
 		return ImageStatus{}, false
 	}
 	timeout := updateCheckTimeout
+	parent := r.Context()
 	if name == "install" {
 		timeout = imageInstallTimeout
+		// Detach from the HTTP request like flashInstall: reloading the page
+		// or a locked phone screen must not abort an in-flight download.
+		parent = context.WithoutCancel(parent)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	var (
 		st  ImageStatus
@@ -153,6 +178,10 @@ func (s *Server) imageCheck(w http.ResponseWriter, r *http.Request) {
 func (s *Server) imageInstall(w http.ResponseWriter, r *http.Request) {
 	if r.PostFormValue("confirm") != "yes" {
 		s.back(w, r, "/system", false, "Tick the box to confirm the image update.")
+		return
+	}
+	if v, ok := s.imagePageView(r.Context()); ok && v.Status.Running {
+		s.back(w, r, "/system", false, "An image update is already running: watch the log.")
 		return
 	}
 	st, ok := s.imageAction(w, r, "install the image", "install")

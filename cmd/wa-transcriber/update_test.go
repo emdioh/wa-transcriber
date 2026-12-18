@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -12,7 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -387,4 +390,169 @@ func TestUpdateServiceAssetURL(t *testing.T) {
 
 func TestUpdateServiceImplementsUpdater(t *testing.T) {
 	var _ web.Updater = (*updateService)(nil)
+}
+
+func TestProgressLogThrottling(t *testing.T) {
+	clock := updateTestNow
+	pl := progressLog{
+		stepBytes: 4 << 20,
+		stepTime:  2 * time.Second,
+		now:       func() time.Time { return clock },
+	}
+	const total = 10 << 20
+	// Starting downloading at 0 bytes does not emit a duplicate start line.
+	if pl.shouldLog("downloading", 0, total) {
+		t.Fatal("logged at 0 bytes")
+	}
+	// Small chunks below both byte and time thresholds are suppressed.
+	if pl.shouldLog("downloading", 32<<10, total) {
+		t.Fatal("logged noisy 32 KB chunk")
+	}
+	if pl.shouldLog("downloading", 1<<20, total) {
+		t.Fatal("logged before byte or time threshold")
+	}
+	// Crossing stepBytes logs once.
+	if !pl.shouldLog("downloading", 4<<20, total) {
+		t.Fatal("did not log at stepBytes")
+	}
+	// Next small chunk right after is suppressed.
+	if pl.shouldLog("downloading", 4<<20+64<<10, total) {
+		t.Fatal("logged immediately after stepBytes")
+	}
+	// Crossing stepTime with new bytes logs once (slow link feedback).
+	clock = clock.Add(2 * time.Second)
+	if !pl.shouldLog("downloading", 4<<20+128<<10, total) {
+		t.Fatal("did not log after stepTime")
+	}
+	// Reaching total logs completion.
+	if !pl.shouldLog("downloading", total, total) {
+		t.Fatal("did not log completion")
+	}
+	// Transitioning to verifying logs once.
+	if !pl.shouldLog("verifying", total, total) {
+		t.Fatal("did not log verifying transition")
+	}
+}
+
+func TestUpdateServiceLiveProgress(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	body := testBinary(t, dir)
+	asset := ownAssetKey()
+	if asset == "" {
+		t.Skipf("no release asset for %s", runtime.GOARCH)
+	}
+
+	pub, priv := updateKeys(t)
+	m := testManifest(t, "v0.2.0", asset, body)
+	mBytes, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ed25519.Sign(priv, mBytes)
+	split := len(body) / 2
+	release := make(chan struct{})
+	firstSent := make(chan struct{})
+	var firstOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/latest/download/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(mBytes)
+	})
+	mux.HandleFunc("/latest/download/manifest.json.ed25519", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(sig) + "\n"))
+	})
+	mux.HandleFunc("/latest/download/"+m.Assets[asset].File, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body[:split])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		firstOnce.Do(func() { close(firstSent) })
+		<-release
+		_, _ = w.Write(body[split:])
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	svc := newUpdateService(binDir, "v0.1.0", srv.URL+"/latest/download/manifest.json",
+		filepath.Join(dir, "updates", "check.json"), pub, nil, logger)
+	if svc == nil {
+		t.Fatal("service disabled")
+	}
+
+	if _, err := svc.Check(context.Background()); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+
+	type res struct {
+		st  web.UpdateStatus
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		st, err := svc.Install(context.Background())
+		done <- res{st, err}
+	}()
+
+	select {
+	case <-firstSent:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for first chunk")
+	}
+
+	// Poll Status() until it observes partial download progress without blocking.
+	deadline := time.Now().Add(5 * time.Second)
+	var mid web.UpdateStatus
+	for time.Now().Before(deadline) {
+		mid = svc.Status(context.Background())
+		if mid.Running && mid.Phase == "downloading" && mid.DoneBytes > 0 && mid.DoneBytes < int64(len(body)) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !mid.Running || mid.Phase != "downloading" || mid.DoneBytes <= 0 || mid.TotalBytes != int64(len(body)) {
+		close(release)
+		t.Fatalf("mid-install Status() = %+v", mid)
+	}
+
+	// Concurrent Install while running must fail immediately.
+	if _, err := svc.Install(context.Background()); err == nil || !strings.Contains(err.Error(), "already running") {
+		close(release)
+		t.Fatalf("concurrent Install = %v, want already running", err)
+	}
+
+	close(release)
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("Install: %v", r.err)
+	}
+	if r.st.Running || r.st.Phase != "" || r.st.DoneBytes != 0 || r.st.TotalBytes != 0 {
+		t.Fatalf("Install returned uncleared progress: %+v", r.st)
+	}
+	if after := svc.Status(context.Background()); after.Running || after.DoneBytes != 0 || after.TotalBytes != 0 {
+		t.Fatalf("Status() after Install = %+v, want cleared", after)
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if !strings.Contains(logs, "update: downloading") || !strings.Contains(logs, "update: verifying") {
+		t.Fatalf("expected download and verifying log lines, got:\n%s", logs)
+	}
+}
+
+type syncWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }

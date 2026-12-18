@@ -21,12 +21,13 @@
   <p>The language of the WhatsApp replies. The web UI stays in English.</p>
 </section>
 {{with .Update}}
-<section class="card">
+<section class="card"{{if .Refreshing}} data-refresh="busy"{{end}}>
   <h2>Software</h2>
   <dl>
     <dt>Version</dt><dd><code>{{.Status.Current}}</code></dd>
     {{if .Checked}}<dt>Last check</dt><dd>{{.Checked}}</dd>{{end}}
     <dt>Found</dt><dd>{{if .Status.Available}}<strong>{{.Status.Available}}</strong> is available{{if .Status.NotesURL}} · <a href="{{.Status.NotesURL}}" target="_blank" rel="noopener">release notes</a>{{end}}{{else}}no new version{{end}}</dd>
+    {{if .Status.Running}}<dt>In progress</dt><dd>{{.Phase}}{{with .Progress}} · {{.}}{{end}}{{if .HasPercent}} · {{.Percent}} %{{end}}</dd>{{end}}
     {{if .Status.Installed}}<dt>Installed</dt><dd>{{.Status.Installed}} — waiting for the restart</dd>{{end}}
   </dl>
   {{with .Status.LastFailure}}<p class="flash err" role="status">⚠ {{.}}</p>{{end}}
@@ -46,12 +47,14 @@
   </form>
   {{with .CheckEnv}}<p class="muted">Automatic checks are set by {{.}}, so this choice is read-only.</p>{{end}}
   {{with .AutoEnv}}<p class="muted">Install without asking is set by {{.}}.</p>{{end}}
-  {{if .Status.Available}}
+  {{if .Status.Running}}
+  <p class="flash ok" role="status">⏳ An update is running ({{.Phase}}{{with .Progress}} · {{.}}{{end}}{{if .HasPercent}} · {{.Percent}} %{{end}}). A download can take minutes on a slow connection; this page refreshes itself, and the <a href="/logs">log</a> shows live progress.</p>
+  {{else if .Status.Available}}
   <form method="post" action="/system/update/install" class="stack">
     <label class="check"><input type="checkbox" name="confirm" value="yes" required> Install {{.Status.Available}} and restart</label>
     <button>Install and restart</button>
   </form>
-  <p class="muted">The device restarts after installing: reload this page in about {{.ReloadSecs}} seconds. A voice note being transcribed right now loses its reply.</p>
+  <p class="muted">A download can take minutes on a slow connection: watch the <a href="/logs">log</a> or reload this page to see progress. The device restarts after installing: reload this page in about {{.ReloadSecs}} seconds. A voice note being transcribed right now loses its reply.</p>
   {{end}}
   {{if .Status.CanRollback}}
   <form method="post" action="/system/update/rollback" class="stack">
@@ -63,7 +66,7 @@
 </section>
 {{end}}
 {{with .Image}}
-<section class="card">
+<section class="card"{{if .Refreshing}} data-refresh="busy"{{end}}>
   <h2>System image</h2>
   {{if .Status.LayoutError}}
   <p class="flash err" role="status">⚠ {{.Status.LayoutError}}</p>
@@ -73,6 +76,7 @@
     <dt>Running</dt><dd>slot {{.Status.Slot}}{{with .Status.Current}} · <code>{{.}}</code>{{end}}</dd>
     <dt>Other slot</dt><dd>slot {{.Status.OtherSlot}} · {{if .Status.Bootable}}holds a verified image{{with .Status.OtherVersion}} · <code>{{.}}</code>{{end}}{{else if .Status.OtherVersion}}installed · <code>{{.Status.OtherVersion}}</code>{{else if .Status.OtherPresent}}installed (version unknown){{else}}no image installed{{end}}</dd>
     <dt>Available</dt><dd>{{if .Status.Available}}{{.Status.Available}}{{with .Size}} · {{.}}{{end}}{{if .Status.NotesURL}} · <a href="{{.Status.NotesURL}}" target="_blank" rel="noopener">release notes</a>{{end}}{{else}}no image for this device found yet{{end}}</dd>
+    {{if .Status.Running}}<dt>In progress</dt><dd>{{.Phase}}{{with .Progress}} · {{.}}{{end}}{{if .HasPercent}} · {{.Percent}} %{{end}}</dd>{{end}}
     {{if .Status.Switched}}<dt>Switched</dt><dd>the next start uses slot {{.Status.OtherSlot}}, waiting for the health check</dd>{{end}}
   </dl>
   {{with .Status.LastFailure}}<p class="flash err" role="status">⚠ {{.}}</p>{{end}}
@@ -80,12 +84,14 @@
     <button class="secondary">Check for a new image</button>
   </form>
   <p class="muted">The same signed release manifest as the version above, so no extra account or token.</p>
-  {{if .Status.Installable}}
+  {{if .Status.Running}}
+  <p class="flash ok" role="status">⏳ An image update is running ({{.Phase}}{{with .Progress}} · {{.}}{{end}}{{if .HasPercent}} · {{.Percent}} %{{end}}). A download can take minutes on a slow connection; this page refreshes itself, and the <a href="/logs">log</a> shows live progress.</p>
+  {{else if .Status.Installable}}
   <form method="post" action="/system/image/install" class="stack">
     <label class="check"><input type="checkbox" name="confirm" value="yes" required> Install image {{.Status.Available}} on the other slot and restart</label>
     <button>Install and restart</button>
   </form>
-  <p class="muted">The image is written to the slot that is not running and read back before the device switches to it, so a failed download or a card that lies cannot leave it without a system. It restarts when done: reload this page in about {{.ReloadSecs}} seconds, and longer for a large download. Settings, session and WiFi networks are not touched, so the phone stays paired. If the new system does not come up healthy three times, the device goes back to this one by itself.</p>
+  <p class="muted">A download can take minutes on a slow connection: watch the <a href="/logs">log</a> or reload this page to see progress. The image is written to the slot that is not running and read back before the device switches to it, so a failed download or a card that lies cannot leave it without a system. It restarts when done: reload this page in about {{.ReloadSecs}} seconds, and longer for a large download. Settings, session and WiFi networks are not touched, so the phone stays paired. If the new system does not come up healthy three times, the device goes back to this one by itself.</p>
   {{end}}
   {{if .Status.CanRollback}}
   <form method="post" action="/system/image/rollback" class="stack">

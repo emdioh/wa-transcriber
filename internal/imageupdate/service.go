@@ -33,6 +33,15 @@ import (
 // (see FindSlots). It is ErrNoSlots with the wording the UI uses.
 var ErrAmbiguousSlots = ErrNoSlots
 
+// Progress is the live state of an in-flight image download, write or
+// read-back verification: zero when idle.
+type Progress struct {
+	Running    bool
+	Phase      string // "downloading", "writing", "verifying"
+	DoneBytes  int64
+	TotalBytes int64
+}
+
 // Service writes images into the inactive root slot and moves the boot file.
 // The paths are all in Layout, so a test runs the whole thing on files. One
 // mutex serialises install, switch, rollback and confirm: two clicks cannot
@@ -55,8 +64,30 @@ type Service struct {
 	// Previous when switching away from the running slot so the UI can name
 	// what is in the other slot after a switch. Optional.
 	CurrentVersion string
+	// OnProgress, when not nil, is called as an install downloads/writes and
+	// verifies the inactive slot, and once with Running=false when it ends.
+	OnProgress func(Progress)
 
-	mu sync.Mutex
+	mu     sync.Mutex
+	progMu sync.Mutex
+	prog   Progress
+}
+
+// Progress returns a snapshot of the in-flight install, or the zero value when
+// idle. It never blocks on a running install.
+func (s *Service) Progress() Progress {
+	s.progMu.Lock()
+	defer s.progMu.Unlock()
+	return s.prog
+}
+
+func (s *Service) setProgress(p Progress) {
+	s.progMu.Lock()
+	s.prog = p
+	s.progMu.Unlock()
+	if s.OnProgress != nil {
+		s.OnProgress(p)
+	}
 }
 
 func (s *Service) log() *slog.Logger {
@@ -118,7 +149,16 @@ func (s *Service) Install(ctx context.Context, src io.Reader, size int64, sum st
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.setProgress(Progress{Running: true, Phase: "writing", TotalBytes: size})
+	defer s.setProgress(Progress{})
 
+	return s.installLocked(ctx, src, size, sum, "writing")
+}
+
+// installLocked writes src into the inactive slot and verifies it; the caller
+// holds s.mu and owns clearing progress when finished.
+func (s *Service) installLocked(ctx context.Context, src io.Reader, size int64, sum, writePhase string) (SlotState, error) {
+	var zero SlotState
 	slots, err := s.Layout.FindSlots()
 	if err != nil {
 		return zero, err
@@ -139,7 +179,9 @@ func (s *Service) Install(ctx context.Context, src io.Reader, size int64, sum st
 		return zero, fmt.Errorf("imageupdate: open %s: %w", target.Path, err)
 	}
 	h := sha256.New()
-	n, copyErr := copyCtx(ctx, io.MultiWriter(f, h), src, size)
+	n, copyErr := copyCtx(ctx, io.MultiWriter(f, h), src, size, func(done int64) {
+		s.setProgress(Progress{Running: true, Phase: writePhase, DoneBytes: done, TotalBytes: size})
+	})
 	if copyErr != nil {
 		f.Close()
 		return zero, fmt.Errorf("imageupdate: write %s: %w", target.Path, copyErr)
@@ -163,7 +205,7 @@ func (s *Service) Install(ctx context.Context, src io.Reader, size int64, sum st
 	// The read-back: what the partition returns now has to equal what we
 	// meant to write. This is the one check that would catch an SD card
 	// that lies, and it is cheap compared to the boot it saves.
-	got, err := s.hashBack(target.Path)
+	got, err := s.hashBack(ctx, target.Path, size)
 	if err != nil {
 		return zero, err
 	}
@@ -191,8 +233,9 @@ func (s *Service) Install(ctx context.Context, src io.Reader, size int64, sum st
 	return target, nil
 }
 
-// hashBack reads the written partition and returns its sha256.
-func (s *Service) hashBack(path string) (string, error) {
+// hashBack reads the written partition and returns its sha256 while reporting
+// verification progress.
+func (s *Service) hashBack(ctx context.Context, path string, total int64) (string, error) {
 	read := s.VerifyRead
 	if read == nil {
 		read = func(p string) (io.Reader, error) { return os.Open(p) }
@@ -204,9 +247,30 @@ func (s *Service) hashBack(path string) (string, error) {
 	if c, ok := r.(io.Closer); ok {
 		defer c.Close()
 	}
+	s.setProgress(Progress{Running: true, Phase: "verifying", DoneBytes: 0, TotalBytes: total})
 	h := sha256.New()
-	if _, err := io.Copy(h, r); err != nil {
-		return "", fmt.Errorf("imageupdate: read back %s: %w", path, err)
+	buf := make([]byte, 256<<10)
+	var done int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("imageupdate: read back %s: %w", path, err)
+		}
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+			done += int64(n)
+			rep := done
+			if total > 0 && rep > total {
+				rep = total
+			}
+			s.setProgress(Progress{Running: true, Phase: "verifying", DoneBytes: rep, TotalBytes: total})
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return "", fmt.Errorf("imageupdate: read back %s: %w", path, rerr)
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -452,13 +516,24 @@ type Status struct {
 	RollbackTo  string
 	// LastFailure is the one-line warning after an automatic fallback.
 	LastFailure string
+	// Running, Phase, DoneBytes and TotalBytes report an in-flight install
+	// so callers can show live progress without blocking on s.mu.
+	Running    bool
+	Phase      string
+	DoneBytes  int64
+	TotalBytes int64
 }
 
-// Status reads the current state; it never fails the caller.
+// Status reads the current state; it never fails the caller and never blocks
+// on an in-flight Install.
 func (s *Service) Status() Status {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st := Status{}
+	p := s.Progress()
+	st := Status{
+		Running:    p.Running,
+		Phase:      p.Phase,
+		DoneBytes:  p.DoneBytes,
+		TotalBytes: p.TotalBytes,
+	}
 	slots, err := s.Layout.FindSlots()
 	if err != nil {
 		return st
@@ -499,7 +574,7 @@ func (s *Service) Status() Status {
 // copyCtx copies exactly size bytes from r to w, stopping when ctx ends. It
 // does not read past size, so a stream that is too long is caught by the
 // caller's n comparison rather than silently written.
-func copyCtx(ctx context.Context, w io.Writer, r io.Reader, size int64) (int64, error) {
+func copyCtx(ctx context.Context, w io.Writer, r io.Reader, size int64, onProgress func(done int64)) (int64, error) {
 	buf := make([]byte, 256<<10)
 	var total int64
 	for total < size {
@@ -516,6 +591,9 @@ func copyCtx(ctx context.Context, w io.Writer, r io.Reader, size int64) (int64, 
 				return total, werr
 			}
 			total += int64(n)
+			if onProgress != nil {
+				onProgress(total)
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -555,6 +633,17 @@ func (d *Downloader) Fetch(ctx context.Context, url string, svc *Service, size i
 	if svc == nil {
 		return zero, errors.New("imageupdate: download without a service")
 	}
+	if size <= 0 {
+		return zero, fmt.Errorf("imageupdate: image size %d is not plausible", size)
+	}
+	if len(sum) != 64 || !isHex(sum) {
+		return zero, fmt.Errorf("imageupdate: image sha256 %q", sum)
+	}
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	svc.setProgress(Progress{Running: true, Phase: "downloading", TotalBytes: size})
+	defer svc.setProgress(Progress{})
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return zero, fmt.Errorf("imageupdate: request: %w", err)
@@ -581,7 +670,7 @@ func (d *Downloader) Fetch(ctx context.Context, url string, svc *Service, size i
 	// LimitReader one byte past the cap: an over-long body is detected, not
 	// written into a partition.
 	body := io.LimitReader(resp.Body, size+1)
-	slot, err := svc.Install(ctx, body, size, sum)
+	slot, err := svc.installLocked(ctx, body, size, sum, "downloading")
 	if err != nil {
 		return zero, err
 	}

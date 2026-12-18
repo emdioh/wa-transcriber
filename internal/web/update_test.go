@@ -458,3 +458,60 @@ func TestLoginResetRefusesForeignOrigin(t *testing.T) {
 		t.Fatalf("status %d, resets %d", resp.StatusCode, h.resetCount())
 	}
 }
+
+func TestUpdateCardShowsDownloadNoteAndProgress(t *testing.T) {
+	u := newUpdateHarness(t, UpdateStatus{
+		Enabled: true, Current: "v0.1.0", Available: "v0.3.0",
+	})
+	// When an update is available (not running), the card notes that a
+	// download can take minutes and does not auto-refresh.
+	_, _, body := u.get(u.c, "/system")
+	if !strings.Contains(body, "can take minutes") {
+		t.Fatalf("available update card missing slow-download note:\n%s", body)
+	}
+	if strings.Contains(body, `data-refresh="busy"`) {
+		t.Fatalf("idle update card unexpectedly sets data-refresh=busy:\n%s", body)
+	}
+
+	// While an update is running, the card shows live phase/bytes/percent,
+	// hides the install form, enables auto-refresh, and rejects duplicate POSTs.
+	u.up.mu.Lock()
+	u.up.st.Running = true
+	u.up.st.Phase = "downloading"
+	u.up.st.DoneBytes = 12 << 20
+	u.up.st.TotalBytes = 24 << 20
+	u.up.mu.Unlock()
+
+	_, _, body = u.get(u.c, "/system")
+	for _, want := range []string{
+		`data-refresh="busy"`, "In progress", "downloading", "12 MB / 24 MB", "50 %", "can take minutes",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("running update card missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `action="/system/update/install"`) {
+		t.Fatalf("running update card still offers the install form:\n%s", body)
+	}
+
+	// A duplicate POST while running is refused without invoking Updater.Install.
+	_, _, page := u.post(u.c, "/system/update/install", url.Values{"confirm": {"yes"}})
+	if !strings.Contains(page, "already running") {
+		t.Fatalf("duplicate install was not refused:\n%s", page)
+	}
+	if _, installs, _ := u.up.counts(); installs != 0 {
+		t.Fatalf("installs = %d while running, want 0", installs)
+	}
+
+	// Verifying phase is rendered too.
+	u.up.mu.Lock()
+	u.up.st.Phase = "verifying"
+	u.up.st.DoneBytes = 24 << 20
+	u.up.mu.Unlock()
+	_, _, body = u.get(u.c, "/system")
+	for _, want := range []string{"verifying", "24 MB / 24 MB", "100 %"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("verifying update card missing %q:\n%s", want, body)
+		}
+	}
+}
