@@ -294,6 +294,28 @@ for tty in ttyS0 ttyAMA0 ttyGS0 tty1; do
 	grep -q "$tty" "$OVL/etc/init.d/S02console" ||
 		fail "S02console does not handle $tty"
 done
+sh -n "$OVL/etc/init.d/S02console" ||
+	fail "S02console has a shell syntax error"
+# USB gadget console (wat-f2z.13): usb_acm must retry in the background until
+# both the UDC and /dev/ttyGS0 appear (never giving up after a short timeout),
+# and spawn must wait for /dev/$dev before each getty so re-enumeration recovers.
+grep -q 'while \[ ! -c "/dev/\$dev" \]' "$OVL/etc/init.d/S02console" ||
+	fail "S02console spawn() must wait for /dev/\$dev before starting getty"
+grep -q 'while \[ ! -c /dev/ttyGS0 \]; do$' "$OVL/etc/init.d/S02console" ||
+	fail "S02console must keep waiting for /dev/ttyGS0 instead of giving up after a timeout"
+if grep -q 'ttyGS0 did not appear' "$OVL/etc/init.d/S02console"; then
+	fail "S02console still gives up when /dev/ttyGS0 appears late"
+fi
+awk '
+	/^usb_acm\(\)/ { in_fn = 1 }
+	in_fn && /\/sys\/class\/udc/ { has_udc = 1 }
+	in_fn && /\) <\/dev\/null >\/dev\/null 2>&1 &$/ { has_bg = 1 }
+	in_fn && /^}$/ { in_fn = 0 }
+	END { exit !(has_udc && has_bg) }
+' "$OVL/etc/init.d/S02console" ||
+	fail "S02console usb_acm() must run UDC/ttyGS0 setup in the background"
+sh "$OVL/etc/init.d/S02console" stop ||
+	fail "S02console stop must exit cleanly during rcK"
 for cfg in \
 	CONFIG_WIRELESS=y \
 	CONFIG_WLAN=y \

@@ -15,6 +15,11 @@
 #
 # Called from rcS, after S00boot has mounted /boot.
 
+case "${1:-start}" in
+start) ;;
+*) exit 0 ;;
+esac
+
 # Messages go to the kernel log, which the kernel prints on every active
 # console: the serial header, HDMI and the USB gadget. That way the reason a
 # console did not start is visible even when no console started.
@@ -33,17 +38,20 @@ wat_value() {
 		sed -e 's/[[:space:]]*$//' | tail -n 1
 }
 
-# spawn <tty>: getty in a loop, so a login that ends (or a tty that is not
-# ready yet) starts a new one a second later, like init::respawn would.
+# spawn <tty>: getty in a loop, so a login that ends (or a tty that disappears
+# and re-enumerates) starts a new one a second later, like init::respawn would.
 spawn() {
 	dev="$1"
 	(
 		sleep 1
 		while :; do
+			while [ ! -c "/dev/$dev" ]; do
+				sleep 1
+			done
 			/sbin/getty -L 115200 "$dev" vt100
 			sleep 1
 		done
-	) &
+	) </dev/null >/dev/null 2>&1 &
 }
 
 # The console UART, told apart by the model string: the BeagleBone uses
@@ -67,40 +75,70 @@ serial_dev() {
 # usb_acm exposes a CDC-ACM port on the USB client port through configfs
 # (the kernel has CONFIG_USB_CONFIGFS_ACM=y, so nothing has to be loaded),
 # then starts a getty on the /dev/ttyGS0 it creates.
+#
+# Runs in the background so rcS never stalls waiting for USB enumeration, and
+# keeps retrying until both a UDC and /dev/ttyGS0 appear (after a warm reboot
+# with a host attached, either can show up later than a short fixed timeout).
 usb_acm() {
-	mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config || return 1
-	g=/sys/kernel/config/usb_gadget/wat
-	if [ ! -d "$g" ]; then
-		mkdir -p "$g" || return 1
-		echo 0x1d6b >"$g/idVendor"  # Linux Foundation
-		echo 0x0104 >"$g/idProduct" # Multifunction Composite Gadget
-		echo 0x0100 >"$g/bcdUSB"
-		echo 0x0100 >"$g/bcdDevice"
-		mkdir -p "$g/strings/0x409"
-		echo "wa-transcriber" >"$g/strings/0x409/serialnumber"
-		echo "wa" >"$g/strings/0x409/manufacturer"
-		echo "wa-transcriber console" >"$g/strings/0x409/product"
-		mkdir -p "$g/configs/c.1/strings/0x409"
-		echo "acm" >"$g/configs/c.1/strings/0x409/configuration"
-		mkdir -p "$g/functions/acm.usb0" || return 1
-		ln -s "$g/functions/acm.usb0" "$g/configs/c.1/" 2>/dev/null
-	fi
-	udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
-	if [ -z "$udc" ]; then
-		log "no USB device controller: is the port in peripheral mode?"
-		return 1
-	fi
-	echo "$udc" >"$g/UDC" || return 1
-	i=0
-	while [ ! -c /dev/ttyGS0 ] && [ "$i" -lt 25 ]; do
-		sleep 0.2
-		i=$((i + 1))
-	done
-	if [ ! -c /dev/ttyGS0 ]; then
-		log "ttyGS0 did not appear"
-		return 1
-	fi
-	spawn ttyGS0
+	(
+		mountpoint -q /sys/kernel/config ||
+			mount -t configfs none /sys/kernel/config || {
+				log "cannot mount configfs for USB console"
+				exit 1
+			}
+		g=/sys/kernel/config/usb_gadget/wat
+		if [ ! -d "$g" ]; then
+			mkdir -p "$g" || {
+				log "cannot create USB gadget directory"
+				exit 1
+			}
+			echo 0x1d6b >"$g/idVendor"  # Linux Foundation
+			echo 0x0104 >"$g/idProduct" # Multifunction Composite Gadget
+			echo 0x0100 >"$g/bcdUSB"
+			echo 0x0100 >"$g/bcdDevice"
+			mkdir -p "$g/strings/0x409"
+			echo "wa-transcriber" >"$g/strings/0x409/serialnumber"
+			echo "wa" >"$g/strings/0x409/manufacturer"
+			echo "wa-transcriber console" >"$g/strings/0x409/product"
+			mkdir -p "$g/configs/c.1/strings/0x409"
+			echo "acm" >"$g/configs/c.1/strings/0x409/configuration"
+			mkdir -p "$g/functions/acm.usb0" || {
+				log "cannot create USB ACM function"
+				exit 1
+			}
+			ln -s "$g/functions/acm.usb0" "$g/configs/c.1/" 2>/dev/null
+		fi
+
+		logged_udc=0
+		while :; do
+			udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+			if [ -z "$udc" ]; then
+				if [ "$logged_udc" -eq 0 ]; then
+					log "no USB device controller yet, retrying in background"
+					logged_udc=1
+				fi
+				sleep 1
+				continue
+			fi
+			cur=$(cat "$g/UDC" 2>/dev/null)
+			if [ "$cur" = "$udc" ] || echo "$udc" >"$g/UDC" 2>/dev/null; then
+				break
+			fi
+			sleep 1
+		done
+
+		logged_tty=0
+		while [ ! -c /dev/ttyGS0 ]; do
+			if [ "$logged_tty" -eq 0 ]; then
+				log "waiting for /dev/ttyGS0"
+				logged_tty=1
+			fi
+			sleep 1
+		done
+
+		log "USB console ready on /dev/ttyGS0"
+		spawn ttyGS0
+	) </dev/null >/dev/null 2>&1 &
 }
 
 mode=$(wat_value console) || mode=
@@ -128,7 +166,7 @@ esac
 
 case "$mode" in
 usb | both | all)
-	usb_acm || log "USB console not available"
+	usb_acm
 	;;
 esac
 
