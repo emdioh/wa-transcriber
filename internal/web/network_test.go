@@ -39,7 +39,7 @@ func (f *fakeNet) SaveNetwork(ssid, pass string) error {
 		return f.saveErr
 	}
 	f.savedCalls = append(f.savedCalls, ssid+":"+pass)
-	f.saved = append(f.saved, netmgr.SavedNetwork{SSID: ssid})
+	f.saved = append(f.saved, netmgr.SavedNetwork{SSID: ssid, Open: pass == ""})
 	return nil
 }
 func (f *fakeNet) ForgetNetwork(ssid string) error {
@@ -219,5 +219,41 @@ func TestNetworkPageShowsAPUnavailableReason(t *testing.T) {
 	}
 	if strings.Contains(body, "/network/policy") {
 		t.Fatalf("AP policy form shown when AP is unavailable: %s", body)
+	}
+}
+
+func TestNetworkConnectOpenNetwork(t *testing.T) {
+	h, nm := newNetHarness(t)
+	nm.interfaces = []netmgr.Interface{
+		{Name: "wlan0", Kind: netmgr.KindWiFi, State: netmgr.StateUp},
+	}
+	// From scan results: secured=0, no passphrase.
+	_, _, body := h.post(h.c, "/network/connect", url.Values{
+		"ssid": {"cafe-open"}, "secured": {"0"},
+	})
+	if !strings.Contains(body, "Saved") {
+		t.Fatalf("open network from scan rejected: %s", body)
+	}
+	// From hidden-network form: unchecked secured, empty passphrase.
+	_, _, body = h.post(h.c, "/network/connect", url.Values{
+		"ssid": {"hidden-open"}, "passphrase": {""},
+	})
+	if !strings.Contains(body, "Saved") {
+		t.Fatalf("hidden open network rejected: %s", body)
+	}
+	if len(nm.savedCalls) != 2 || nm.savedCalls[0] != "cafe-open:" || nm.savedCalls[1] != "hidden-open:" {
+		t.Fatalf("savedCalls = %v", nm.savedCalls)
+	}
+	// Saved networks table marks them as open.
+	_, _, body = h.get(h.c, "/network")
+	if !strings.Contains(body, "cafe-open") || !strings.Contains(body, "<td>open</td>") {
+		t.Fatalf("saved open network not displayed as open: %s", body)
+	}
+	// Checked secured=1 with empty passphrase is still rejected.
+	_, _, body = h.post(h.c, "/network/connect", url.Values{
+		"ssid": {"wpa-net"}, "passphrase": {""}, "secured": {"1"},
+	})
+	if !strings.Contains(body, "at least 8") {
+		t.Fatalf("secured network with empty passphrase accepted: %s", body)
 	}
 }

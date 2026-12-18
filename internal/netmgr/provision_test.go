@@ -123,6 +123,36 @@ func TestProvisionWifiRejectsAShortPassphrase(t *testing.T) {
 	}
 }
 
+func TestProvisionWifiOpenNetwork(t *testing.T) {
+	watPath, dataDir := writeProvisionWat(t, "wifi_ssid=CafeOpen\r\nwifi_passphrase=\r\n")
+	s := openStore(t, dataDir)
+	ssid, err := ProvisionWifi(watPath, s)
+	if err != nil || ssid != "CafeOpen" {
+		t.Fatalf("ProvisionWifi = %q, %v", ssid, err)
+	}
+	nets := s.List()
+	if len(nets) != 1 || nets[0].SSID != "CafeOpen" || !nets[0].Open || nets[0].PSK != "" {
+		t.Fatalf("nets = %+v", nets)
+	}
+	// Re-importing the same open network reports no change.
+	ssid, err = ProvisionWifi(watPath, s)
+	if err != nil || ssid != "" {
+		t.Fatalf("second ProvisionWifi = %q, %v; want empty, nil", ssid, err)
+	}
+}
+
+func TestProvisionWifiRejectsMissingPassphraseKey(t *testing.T) {
+	watPath, dataDir := writeProvisionWat(t, "wifi_ssid=Casa\n# wifi_passphrase=commented\n")
+	s := openStore(t, dataDir)
+	_, err := ProvisionWifi(watPath, s)
+	if err == nil || !strings.Contains(err.Error(), "wifi_passphrase") {
+		t.Fatalf("err = %v, want missing wifi_passphrase error", err)
+	}
+	if len(s.List()) != 0 {
+		t.Fatalf("network saved without wifi_passphrase key: %+v", s.List())
+	}
+}
+
 func TestProvisionWifiWithoutTheKeys(t *testing.T) {
 	watPath, dataDir := writeProvisionWat(t, "setup_ap_key=change-me-please\ncountry=IT\n")
 	s := openStore(t, dataDir)

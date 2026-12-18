@@ -11,11 +11,11 @@ import (
 // mounted read-only at /boot, so the values only change between boots.
 const WatTxtPath = "/boot/wat.txt"
 
-// watValue returns the value of key in a wat.txt body. The file is written on
-// other machines, so Windows line endings, '#' comment lines and spaces
-// around the '=' are tolerated; the value itself is only trimmed, because a
-// passphrase may contain '#' or '='.
-func watValue(data []byte, key string) string {
+// watLookup returns the value of key in a wat.txt body and whether the key
+// was present. The file is written on other machines, so Windows line endings,
+// '#' comment lines and spaces around the '=' are tolerated; the value itself
+// is only trimmed, because a passphrase may contain '#' or '='.
+func watLookup(data []byte, key string) (string, bool) {
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -25,9 +25,15 @@ func watValue(data []byte, key string) string {
 		if !ok || strings.TrimSpace(k) != key {
 			continue
 		}
-		return strings.TrimSpace(v)
+		return strings.TrimSpace(v), true
 	}
-	return ""
+	return "", false
+}
+
+// watValue returns the value of key in a wat.txt body, or "" when absent.
+func watValue(data []byte, key string) string {
+	v, _ := watLookup(data, key)
+	return v
 }
 
 // watLastValue returns the last value of key in a wat.txt body (so a line
@@ -99,10 +105,12 @@ func validHostnameLabel(s string) bool {
 // joins without anyone touching the web UI. It returns the SSID when the
 // store changed.
 //
-// A passphrase that cannot work (WPA needs 8 to 63 characters) is an error and
-// not a silent skip: the device would otherwise sit in the setup AP with no
-// hint about the typo on the card. The passphrase is never logged and never
-// stored: WifiStore keeps the derived PSK only.
+// An explicit empty wifi_passphrase= provisions an open network (key_mgmt=NONE).
+// A missing wifi_passphrase key or a non-empty passphrase that cannot work
+// (WPA needs 8 to 63 characters) is an error and not a silent skip: the device
+// would otherwise sit in the setup AP with no hint about the typo on the card.
+// The passphrase is never logged and never stored: WifiStore keeps the derived
+// PSK only.
 func ProvisionWifi(path string, store *WifiStore) (string, error) {
 	if store == nil {
 		return "", nil
@@ -118,8 +126,11 @@ func ProvisionWifi(path string, store *WifiStore) (string, error) {
 	if ssid == "" {
 		return "", nil
 	}
-	pass := watValue(data, "wifi_passphrase")
-	if len(pass) < 8 || len(pass) > 63 {
+	pass, hasPass := watLookup(data, "wifi_passphrase")
+	if !hasPass {
+		return "", fmt.Errorf("wifi_passphrase for %q is missing (set wifi_passphrase= for an open network)", ssid)
+	}
+	if pass != "" && (len(pass) < 8 || len(pass) > 63) {
 		return "", fmt.Errorf("wifi_passphrase for %q: WPA needs 8 to 63 characters", ssid)
 	}
 	changed, err := store.Ensure(ssid, pass)

@@ -56,7 +56,7 @@
       <input name="ssid" required autocomplete="off" autocapitalize="none" spellcheck="false">
     </label>
     <label>Passphrase
-      <input type="password" name="passphrase" autocomplete="off">
+      <input type="password" name="passphrase" autocomplete="off" placeholder="Leave blank for an open network">
     </label>
     <label><input type="checkbox" name="secured" value="1" checked> The network is protected (WPA2)</label>
     <button>Join</button>
@@ -69,10 +69,11 @@
 <section class="card">
   <h2>Saved networks</h2>
   <table>
-    <tr><th>Network</th><th>Last connected</th><th></th></tr>
+    <tr><th>Network</th><th>Security</th><th>Last connected</th><th></th></tr>
     {{range .Saved}}
     <tr>
       <td>{{.SSID}}</td>
+      <td>{{if .Open}}open{{else}}WPA{{end}}</td>
       <td>{{if .LastOK}}{{.LastOK.Format "2006-01-02 15:04"}}{{else}}never{{end}}</td>
       <td><form method="post" action="/network/forget" class="inline">
         <input type="hidden" name="ssid" value="{{.SSID}}">

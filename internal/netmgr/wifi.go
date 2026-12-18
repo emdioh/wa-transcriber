@@ -222,8 +222,14 @@ func renderWPAConf(ctrlDir string, networks []SavedNetwork) string {
 	fmt.Fprintf(&b, "ctrl_interface=%s\n", ctrlDir)
 	b.WriteString("update_config=0\n")
 	for _, n := range networks {
+		ssidHex := hex.EncodeToString([]byte(n.SSID))
+		if n.Open || n.PSK == "" {
+			fmt.Fprintf(&b, "network={\n\tssid=%s\n\tkey_mgmt=NONE\n\tpriority=%d\n}\n",
+				ssidHex, n.Priority)
+			continue
+		}
 		fmt.Fprintf(&b, "network={\n\tssid=%s\n\tpsk=%s\n\tpriority=%d\n}\n",
-			hex.EncodeToString([]byte(n.SSID)), n.PSK, n.Priority)
+			ssidHex, n.PSK, n.Priority)
 	}
 	return b.String()
 }

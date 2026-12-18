@@ -63,6 +63,35 @@ func TestRenderWPAConf(t *testing.T) {
 	}
 }
 
+func TestRenderWPAConfGoldenOpenAndWPA(t *testing.T) {
+	s, err := OpenWifiStore(filepath.Join(t.TempDir(), "wifi.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save("home-wifi", "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save("cafe-open", ""); err != nil {
+		t.Fatal(err)
+	}
+	got := renderWPAConf("/run/wat/wpa", s.List())
+	want := "ctrl_interface=/run/wat/wpa\n" +
+		"update_config=0\n" +
+		"network={\n" +
+		"\tssid=636166652d6f70656e\n" +
+		"\tkey_mgmt=NONE\n" +
+		"\tpriority=2\n" +
+		"}\n" +
+		"network={\n" +
+		"\tssid=686f6d652d77696669\n" +
+		"\tpsk=f6d02111aaaf20c1ee53179f99ebaf3a63dadc857cb5aed178e600c73b856620\n" +
+		"\tpriority=1\n" +
+		"}\n"
+	if got != want {
+		t.Fatalf("wpa.conf mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestWifiConnectRunsDHCP(t *testing.T) {
 	r := newFakeRunner(nil)
 	ctrl := newFakeWPACtrl()
