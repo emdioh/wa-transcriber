@@ -101,8 +101,9 @@ type Options struct {
 
 	// Unexported hooks for unit tests to observe removal ordering without
 	// depending on filesystem permissions.
-	removeFile func(string) error
-	removeAll  func(string) error
+	removeFile      func(string) error
+	removeAll       func(string) error
+	usbPollInterval time.Duration
 }
 
 // IsInit reports whether this process is PID 1, which is necessary but not

@@ -375,6 +375,11 @@ func (o Options) cmdPS(w io.Writer) {
 // kernel has CONFIG_USB_CONFIGFS_ACM=y, so no module is needed) and starts the
 // diagnostic console on the /dev/ttyGS0 it creates. The attribute values match
 // Linux Foundation vendor id and multifunction composite gadget.
+//
+// If no UDC has registered yet or /dev/ttyGS0 has not yet appeared (for example
+// when the peripheral controller finishes probing after early boot), usbACM
+// returns without blocking Setup and retries in a background goroutine until
+// both are ready or ctx is cancelled.
 func (o Options) usbACM(ctx context.Context) error {
 	if err := o.ensureMount(mountSpec{source: "configfs", target: o.ConfigFS, fstype: "configfs"}); err != nil {
 		return err
@@ -417,32 +422,59 @@ func (o Options) usbACM(ctx context.Context) error {
 			return fmt.Errorf("boot: usb gadget function link: %w", err)
 		}
 	}
+	if _, ready := o.tryUSBACM(g); ready {
+		o.spawn(ctx, "ttyGS0")
+		return nil
+	}
+	poll := o.usbPollInterval
+	if poll <= 0 {
+		poll = 500 * time.Millisecond
+	}
+	log := o.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	log.Info("USB console waiting for device controller and /dev/ttyGS0")
+	go func() {
+		ticker := time.NewTicker(poll)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if udc, ready := o.tryUSBACM(g); ready {
+					log.Info("USB console ready", "udc", udc, "tty", "ttyGS0")
+					o.spawn(ctx, "ttyGS0")
+					return
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+// tryUSBACM attempts to bind the configfs gadget g to a UDC (if not already
+// bound) and checks whether /dev/ttyGS0 exists.
+func (o Options) tryUSBACM(g string) (udc string, ready bool) {
 	udcPath := filepath.Join(g, "UDC")
-	udc := ""
 	if cur, err := os.ReadFile(udcPath); err == nil {
 		udc = strings.TrimSpace(string(cur))
 	}
 	if udc == "" {
-		var err error
-		udc, err = o.firstUDC()
+		found, err := o.firstUDC()
 		if err != nil {
-			return err
+			return "", false
 		}
-		if err := os.WriteFile(udcPath, []byte(udc), 0o644); err != nil {
-			return fmt.Errorf("boot: usb gadget UDC: %w", err)
+		if err := os.WriteFile(udcPath, []byte(found), 0o644); err != nil {
+			return "", false
 		}
+		udc = found
 	}
-	deadline := time.Now().Add(o.Wait)
-	for {
-		if _, err := os.Stat(filepath.Join(o.DevDir, "ttyGS0")); err == nil {
-			o.spawn(ctx, "ttyGS0")
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("boot: /dev/ttyGS0 did not appear after binding %s", udc)
-		}
-		time.Sleep(200 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(o.DevDir, "ttyGS0")); err != nil {
+		return udc, false
 	}
+	return udc, true
 }
 
 // firstUDC returns the USB device controller to bind the gadget to.

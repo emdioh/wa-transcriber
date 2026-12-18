@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseConsoleMode(t *testing.T) {
@@ -113,6 +114,9 @@ func TestSetupConsoleOffAndUnknown(t *testing.T) {
 }
 
 func TestSetupConsoleWithoutUDC(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	m := newFakeMachine(t)
 	writeFile(t, filepath.Join(m.devDir, "ttyGS0"), nil)
 	var spawned []string
@@ -125,9 +129,68 @@ func TestSetupConsoleWithoutUDC(t *testing.T) {
 	writeFile(t, o.WatFile, []byte("console=usb\n"))
 	writeFile(t, o.ModelFile, []byte("TI AM335x BeagleBone Black"))
 
-	o.setupConsole(context.Background())
+	o.setupConsole(ctx)
 	if len(spawned) != 0 {
 		t.Fatalf("a USB console was started with no device controller: %v", spawned)
+	}
+}
+
+func TestUSBACMLateUDCEnumerationAndTTYGS0(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	m := newFakeMachine(t)
+	udcDir := filepath.Join(m.dir, "udc")
+	if err := os.MkdirAll(udcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	spawned := make(chan string, 1)
+	o := m.options()
+	o.ConfigFS = filepath.Join(m.dir, "configfs")
+	o.UDCDir = udcDir
+	o.usbPollInterval = 10 * time.Millisecond
+	o.Spawn = func(tty string) { spawned <- tty }
+
+	// Neither UDC nor /dev/ttyGS0 exists yet: usbACM must return immediately
+	// without blocking Setup().
+	start := time.Now()
+	if err := o.usbACM(ctx); err != nil {
+		t.Fatalf("usbACM: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("usbACM blocked for %v while waiting for UDC", elapsed)
+	}
+
+	// Late UDC registration: gadget UDC should be bound, but console must wait
+	// until /dev/ttyGS0 also appears.
+	writeFile(t, filepath.Join(udcDir, "musb-hdrc.1.auto"), nil)
+	udcPath := filepath.Join(o.ConfigFS, "usb_gadget", "wat", "UDC")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if b, err := os.ReadFile(udcPath); err == nil && strings.TrimSpace(string(b)) == "musb-hdrc.1.auto" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("UDC was never bound after late enumeration")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case tty := <-spawned:
+		t.Fatalf("spawned %q before /dev/ttyGS0 appeared", tty)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Now /dev/ttyGS0 appears: background goroutine must spawn the console.
+	writeFile(t, filepath.Join(m.devDir, "ttyGS0"), nil)
+	select {
+	case tty := <-spawned:
+		if tty != "ttyGS0" {
+			t.Fatalf("spawned %q, want ttyGS0", tty)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ttyGS0 console was not spawned after late enumeration")
 	}
 }
 
