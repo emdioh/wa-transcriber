@@ -172,11 +172,13 @@ func run() error {
 
 	started := time.Now()
 	st := status.New(started)
+	experiments := os.Getenv("WAT_EXPERIMENTS") == "1"
 	client, err := wa.Open(ctx, wa.Options{
-		DBPath: filepath.Join(*dataDir, "session.db"),
-		Log:    log,
-		Status: st,
-		QROut:  os.Stderr,
+		DBPath:      filepath.Join(*dataDir, "session.db"),
+		Log:         log,
+		Status:      st,
+		QROut:       os.Stderr,
+		Experiments: experiments,
 	})
 	if err != nil {
 		return err
@@ -225,6 +227,10 @@ func run() error {
 		Version:     version,
 		Started:     started,
 		Log:         log,
+	}
+	if experiments {
+		b.Experiments = &bot.Experiment{Prober: client}
+		log.Info("experiments enabled")
 	}
 	b.Reset = func(ctx context.Context) error {
 		client.Logout(ctx)

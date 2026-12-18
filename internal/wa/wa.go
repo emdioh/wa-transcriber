@@ -47,6 +47,8 @@ type Options struct {
 	Status *status.Tracker
 	// QROut receives a terminal rendering of pairing QR codes (nil: none).
 	QROut io.Writer
+	// Experiments enables M2 experiment probe sending and probe-rx logging (WAT_EXPERIMENTS=1).
+	Experiments bool
 }
 
 // Client wraps a whatsmeow client.
@@ -362,7 +364,7 @@ func (c *Client) onEvent(evt any) {
 	st := c.opts.Status
 	switch v := evt.(type) {
 	case *events.Message:
-		m := convert(v)
+		m := c.convert(v)
 		if m == nil || c.OnMessage == nil {
 			return
 		}
@@ -396,6 +398,14 @@ func (c *Client) onEvent(evt any) {
 	case *events.HistorySync:
 		// Ignored on purpose (ManualHistorySyncDownload): nothing is downloaded.
 	}
+}
+
+// convert hooks M2 experiment logging (when enabled) before converting v.
+func (c *Client) convert(v *events.Message) *bot.Message {
+	if c.opts.Experiments {
+		c.logProbeRx(v)
+	}
+	return convert(v)
 }
 
 // convert extracts the fields the bot needs; nil for messages to ignore.

@@ -174,6 +174,8 @@ type Bot struct {
 	Network Network
 	// Coord is optional: without it every voice note is transcribed here.
 	Coord Coord
+	// Experiments is optional: set only when WAT_EXPERIMENTS=1 (M2 probe).
+	Experiments *Experiment
 	// WebPort is the web UI port ("" = web UI disabled).
 	WebPort string
 	Version string
@@ -382,6 +384,10 @@ func (b *Bot) onCommand(ctx context.Context, m *Message) {
 		b.cmdT(ctx, m)
 	case "!transcription":
 		b.cmdTranscription(ctx, m, lower(args))
+	case "!probe":
+		if b.Experiments != nil {
+			b.cmdProbe(ctx, m)
+		}
 	case "!status", "!reset", "!password", "!help":
 		if !b.WA.IsSelfChat(ctx, m.Chat) {
 			b.log().Info("admin command ignored outside the self chat", "cmd", name, "chat", m.Chat)
