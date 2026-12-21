@@ -31,6 +31,8 @@ jobs:
       # The manifest the device checks for updates (D17). It is published
       # unsigned here; the owner uploads manifest.json.ed25519 with
       # `make sign-manifest` because CI never has the private key.
+      # -min-from is intentionally omitted by default (any version may upgrade
+      # directly) and only passed manually for intentional breaking migrations.
       - name: Manifest
         run: go run ./tools/wat-manifest -dist dist -version "$GITHUB_REF_NAME" -out dist/manifest.json
 
