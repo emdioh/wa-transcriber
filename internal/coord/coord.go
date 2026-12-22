@@ -116,15 +116,20 @@ func (c *Coordinator) Acquire(ctx context.Context, v Voice) *Lease {
 
 	// Someone else already posted for this note.
 	if c.transcribed(rec) {
+		c.log().Info("coord: skipped, already transcribed", "chat", v.Chat, "msg", v.ID)
 		return nil
 	}
 
 	if d := c.delayFor(rank, v.FromMe); d > 0 {
-		if !c.wait(ctx, rec, d, rank) {
+		if !c.wait(ctx, rec, d, rank, true) {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return c.standDown(ctx, rec, v, rank)
 		}
 	}
 	if c.transcribed(rec) {
+		c.log().Info("coord: skipped, already transcribed", "chat", v.Chat, "msg", v.ID)
 		return nil
 	}
 
@@ -134,7 +139,10 @@ func (c *Coordinator) Acquire(ctx context.Context, v Voice) *Lease {
 			return c.standDown(ctx, rec, v, rank)
 		}
 		// Settle window: a peer with a lower rank may have claimed too.
-		if !c.wait(ctx, rec, c.settle(), rank) {
+		if !c.wait(ctx, rec, c.settle(), rank, false) {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return c.standDown(ctx, rec, v, rank)
 		}
 	}
@@ -151,10 +159,12 @@ func (c *Coordinator) ObserveClaim(chat types.JID, voiceID string, from types.JI
 	if rec.peerClaims == nil {
 		rec.peerClaims = map[string]uint64{}
 	}
-	rec.peerClaims[from.String()] = c.rankUnlocked(voiceID, from)
+	peerRank := c.rankUnlocked(voiceID, from)
+	rec.peerClaims[from.ToNonAD().String()] = peerRank
 	rec.lastTouch = c.now()
 	rec.notify()
 	c.mu.Unlock()
+	c.log().Info("coord: observed peer claim", "chat", chat.ToNonAD(), "msg", voiceID, "from", from.ToNonAD())
 }
 
 // ObserveTranscription records a tagged transcription from another instance.
@@ -168,6 +178,7 @@ func (c *Coordinator) ObserveTranscription(chat types.JID, voiceID string, from 
 	rec.lastTouch = c.now()
 	rec.notify()
 	c.mu.Unlock()
+	c.log().Info("coord: observed peer transcription", "chat", chat.ToNonAD(), "msg", voiceID, "from", from.ToNonAD())
 }
 
 // -- internals --------------------------------------------------------------
@@ -247,7 +258,7 @@ func (c *Coordinator) rankUnlocked(voiceID string, j types.JID) uint64 {
 
 // record returns the state for v, creating it and pruning old ones.
 func (c *Coordinator) record(v Voice) *record {
-	key := v.Chat.String() + "|" + v.ID
+	key := v.Chat.ToNonAD().String() + "|" + v.ID
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.state == nil {
@@ -284,7 +295,10 @@ func (c *Coordinator) transcribed(rec *record) bool {
 func (c *Coordinator) standDown(ctx context.Context, rec *record, v Voice, rank uint64) *Lease {
 	c.mu.Lock()
 	c.counters.StoodDown++
+	peers := len(rec.peerClaims)
+	done := rec.transcribed
 	c.mu.Unlock()
+	c.log().Info("coord: stood down", "chat", v.Chat.ToNonAD(), "msg", v.ID, "peer_claims", peers, "transcribed", done)
 
 	timer := c.after(c.watchdog(v))
 	for {
@@ -325,6 +339,8 @@ func (c *Coordinator) standDown(ctx context.Context, rec *record, v Voice, rank 
 func (c *Coordinator) claimNow(ctx context.Context, rec *record, v Voice, rank uint64) bool {
 	if err := c.Signals.Claim(ctx, v.Chat, v.Sender, v.ID); err != nil {
 		c.log().Warn("coord: claim failed, transcribing anyway", "err", err)
+	} else {
+		c.log().Info("coord: claimed", "chat", v.Chat.ToNonAD(), "msg", v.ID, "from_me", v.FromMe)
 	}
 	c.mu.Lock()
 	rec.selfClaimed = true
@@ -345,12 +361,15 @@ func (c *Coordinator) lowerPeer(rec *record, rank uint64) bool {
 	return false
 }
 
-// wait sleeps for d; false when stood down or cancelled meanwhile.
-func (c *Coordinator) wait(ctx context.Context, rec *record, d time.Duration, rank uint64) bool {
+// wait sleeps for d; false when stood down or cancelled meanwhile. When
+// anyClaim is true (during the pre-claim delay), any peer claim yields
+// immediately regardless of rank; when false (during the post-claim settle
+// window), only a lower-rank peer claim yields.
+func (c *Coordinator) wait(ctx context.Context, rec *record, d time.Duration, rank uint64, anyClaim bool) bool {
 	deadline := c.now().Add(d)
 	for {
 		c.mu.Lock()
-		stoodDown := c.stoodDownLocked(rec, rank)
+		stoodDown := c.stoodDownLocked(rec, rank, anyClaim)
 		wake := rec.ch
 		now := c.now()
 		c.mu.Unlock()
@@ -371,15 +390,15 @@ func (c *Coordinator) wait(ctx context.Context, rec *record, d time.Duration, ra
 }
 
 // stoodDownLocked: another instance is (or will be) doing this note.
-func (c *Coordinator) stoodDownLocked(rec *record, rank uint64) bool {
+func (c *Coordinator) stoodDownLocked(rec *record, rank uint64, anyClaim bool) bool {
 	if rec.transcribed {
 		return true
 	}
 	if len(rec.peerClaims) == 0 {
 		return false
 	}
-	if !c.ClaimMode {
-		return true // observe-only: any claim wins
+	if anyClaim || !c.ClaimMode {
+		return true
 	}
 	for _, r := range rec.peerClaims {
 		if r < rank {

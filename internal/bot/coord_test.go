@@ -146,3 +146,46 @@ func TestStatusShowsCoordinationCounters(t *testing.T) {
 		t.Fatalf("status = %s", got)
 	}
 }
+
+func TestClaimUsesMessageChatAndCanonicalSender(t *testing.T) {
+	e, _, _ := coordEnv(t)
+	var gotChat, gotSender types.JID
+	var gotVoice string
+	e.bot.Coord = &captureCoord{
+		onClaim: func(chat types.JID, voiceID string, from types.JID) {
+			gotChat, gotVoice, gotSender = chat, voiceID, from
+		},
+	}
+	lid := types.NewJID("123456789012345", types.HiddenUserServer)
+	pn := types.NewJID("393471234567", types.DefaultUserServer)
+	claim := e.msg(friend, false, "")
+	claim.Sender = lid
+	claim.Claim = &ClaimInfo{
+		VoiceID: "VOICE9",
+		Chat:    me, // remote key in 1-on-1 chat can differ from receiver's m.Chat
+		Sender:  pn,
+	}
+	e.bot.Handle(context.Background(), claim)
+	if gotChat != friend {
+		t.Fatalf("ObserveClaim chat = %v, want %v", gotChat, friend)
+	}
+	if gotSender != pn {
+		t.Fatalf("ObserveClaim sender = %v, want %v", gotSender, pn)
+	}
+	if gotVoice != "VOICE9" {
+		t.Fatalf("ObserveClaim voice = %q, want VOICE9", gotVoice)
+	}
+}
+
+type captureCoord struct {
+	onClaim func(chat types.JID, voiceID string, from types.JID)
+}
+
+func (c *captureCoord) Acquire(context.Context, Voice) Lease { return nil }
+func (c *captureCoord) ObserveClaim(chat types.JID, voiceID string, from types.JID, _ time.Time) {
+	if c.onClaim != nil {
+		c.onClaim(chat, voiceID, from)
+	}
+}
+func (c *captureCoord) ObserveTranscription(types.JID, string, types.JID) {}
+func (c *captureCoord) Counters() (uint64, uint64, uint64, string)        { return 0, 0, 0, "claim" }
