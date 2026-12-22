@@ -47,7 +47,7 @@ v1, several WhatsApp accounts per device, Internet exposure of the UI.
 | D11 | **Process re-executes itself** for `!reset` / unlink | Exit and rely on a supervisor | Works identically on the image, in Docker and on a dev machine. |
 | D12 | **Network management inside the binary** (driving `wpa_supplicant`, `hostapd`, `dnsmasq`, `udhcpc`), **mDNS implemented in Go** | NetworkManager, iwd, avahi | NetworkManager is too heavy; iwd less portable; avahi is another daemon. In-binary mDNS also works in Docker with host networking. (Planned, milestone 5.) |
 | D13 | **Buildroot** images with read-only root and a `/data` partition | Raspberry Pi OS, Alpine diskless | Smallest image, fastest boot, power-cut safe, one config per board with shared userspace. (Planned, milestone 6.) |
-| D14 | **Multi-transcriber coordination through invisible protocol fields** (empty reaction as claim, tag in the reply) | Visible bot messages, profile "About" text, push name | End-to-end encryption means the server cannot strip extra fields; official clients ignore them. Must be verified first (milestone 2). |
+| D14 | **Multi-transcriber coordination through invisible protocol fields** (empty reaction with `groupingKey="wat/claim/1"` as claim, `ContextInfo.conversionSource="wat/1"` tag in the reply) | Visible bot messages, profile "About" text, push name | End-to-end encryption means the server cannot strip extra fields; official clients ignore them. Verified in M2 (2026-12-22, [M2-results.md](experiments/M2-results.md)): 20/20 delivery, p95 950 ms, zero notifications or visible artifacts. |
 | D15 | **Plain HTTP** for the UI | Self-signed TLS | The device has no domain for a real certificate; self-signed TLS trains users to click through warnings. Acceptable on a home LAN / WPA2 setup AP; the UI must not be exposed to the Internet. |
 | D16 | **A carrier loss never touches the interface address**, and neither does a DHCP rebind: the rootfs overlay ships its own idempotent udhcpc script, and flushing is an explicit `Ethernet.Flush` teardown | Flush on carrier down (M5 as first designed); keep the stock script and pass `udhcpc -R` | Flushing the address on a carrier blip kills the WhatsApp websocket, in-flight uploads and mDNS sockets — and the boards flap right after boot (wat-f2z.9). The destructiveness is in the *script*, not in a client flag: busybox `udhcpc` runs it with `deconfig` before every attempt, and Buildroot's version does `ifconfig $interface 0.0.0.0` there and `ifconfig $interface $ip …` on `bound` — both drop the address. `-R` is worse, not better: it means "release IP on exit", so it runs `deconfig` again on the way out. Our script no-ops on `deconfig` and uses `ip addr replace` (a netlink no-op for an identical address) on `bound`/`renew`; the overlay is rsynced after packages, so it replaces the stock file. |
 | D17 | **Binary updates from GitHub releases, executed from `/data/bin` with three slots (active / previous / pending) and the read-only factory binary as the bootstrap** | Remounting the rootfs rw and overwriting `/usr/bin/wa-transcriber`; full A/B image updates (RAUC, swupdate); a Docker self-update | A running executable cannot be replaced anyway, and the rootfs is read-only by design (D13). Keeping the runtime binary on `/data` makes an update one file write plus one `exec`: no partition, bootloader or image work, and the factory binary on the read-only root can never be damaged by a failed update. Three slots (current, previous, next) is the most a small card needs for rollback; a try counter in `state.json` turns a crash loop into an automatic rollback. Docker is out on purpose: the scratch image has nothing to exec from a volume. Full-image updates wait for a second root slot. |
@@ -218,11 +218,14 @@ and kept 10 minutes:
 
 `!t` bypasses the coordinator: the owner asked explicitly.
 
-**Modes**: observe-only is the default until the M2 experiment proves claims
-invisible on real phones (`-coord-claims` / `WAT_COORD_CLAIMS=1` turns claims
-on). Observe-only still skips notes that already carry a tagged
-transcription, and accepts a rare duplicate. `!status` shows
-`coordination: claim|observe-only, claims N, stood down N, took over N`.## 7. Networking (milestone 5)
+**Modes**: claim mode is the default after M2 proved V1 claims invisible and
+20/20 reliable ([M2-results.md](experiments/M2-results.md)). Pass
+`-coord-claims=false` (or `WAT_COORD_CLAIMS=0`) to fall back to observe-only
+mode, which skips notes that already carry a tagged transcription without
+sending claims. `!status` shows
+`coordination: claim|observe-only, claims N, stood down N, took over N`.
+
+## 7. Networking (milestone 5)
 
 `-network none|managed` (env `WAT_NETWORK`). Mode `none` is the default and
 reports addresses only (Docker, dev machines). Mode `managed` runs as root and

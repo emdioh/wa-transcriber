@@ -80,7 +80,7 @@ people use to reach this UI", stored as top-level `public_url` in
 | `-log-level` | `WAT_LOG_LEVEL` | `info` |
 | `-listen` | `WAT_LISTEN` | `:80` (empty: no web UI) |
 | `-watchdog` | `WAT_WATCHDOG` | empty (disabled); the images pass `/dev/watchdog` |
-| `-coord-claims` | `WAT_COORD_CLAIMS` | off; see [Multi-transcriber](#multi-transcriber) |
+| `-coord-claims` | `WAT_COORD_CLAIMS` | on (`true`); see [Multi-transcriber](#multi-transcriber) |
 | `-healthcheck` | — | probe the local UI and exit 0/1 (used by the image's `HEALTHCHECK`) |
 | `-network` | `WAT_NETWORK` | `none` (`managed` on the image) |
 
@@ -175,15 +175,15 @@ uses this; Docker and dev machines keep `none`):
 When several people in a chat run wa-transcriber, each instance decides
 whether to transcribe a voice note:
 
-- every transcription reply carries an invisible tag, so the others skip a
-  note that is already done;
-- once the M2 experiment confirms that an empty reaction is invisible on all
-  clients, `-coord-claims` (or `WAT_COORD_CLAIMS=1`) lets instances claim a
-  note before working on it, with a hash-based order and a watchdog that
-  takes over if the claimer disappears.
+- every transcription reply carries an invisible tag (`ConversionSource = "wat/1"`),
+  so peers skip a note that is already done;
+- by default (`-coord-claims`, verified invisible and 20/20 reliable in
+  [M2-results.md](docs/experiments/M2-results.md)), instances claim a note with
+  an invisible empty reaction before transcribing, using a hash-based order and
+  a watchdog that takes over if the claimer disappears.
 
-Until then the default is observe-only: no claims, duplicates possible but
-rare.
+Pass `-coord-claims=false` (or `WAT_COORD_CLAIMS=0`) to revert to observe-only
+mode (no claims, only skip already-tagged replies).
 
 ## Transcription settings
 

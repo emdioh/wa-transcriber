@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	// Zone data in the binary: the scratch Docker image has no /usr/share/zoneinfo.
@@ -58,8 +59,8 @@ func run() error {
 	listen := flag.String("listen", envOr("WAT_LISTEN", ":80"), "web UI address, empty to disable (env WAT_LISTEN)")
 	networkMode := flag.String("network", envOr("WAT_NETWORK", "none"), "network management: none or managed (env WAT_NETWORK)")
 	watchdogDev := flag.String("watchdog", os.Getenv("WAT_WATCHDOG"), "hardware watchdog device, empty to disable (env WAT_WATCHDOG)")
-	claimMode := flag.Bool("coord-claims", os.Getenv("WAT_COORD_CLAIMS") == "1",
-		"multi-transcriber claims: on only once the M2 experiment proves them invisible (env WAT_COORD_CLAIMS=1)")
+	claimMode := flag.Bool("coord-claims", envBoolDefault("WAT_COORD_CLAIMS", true),
+		"multi-transcriber claims: on by default after M2 proved V1 invisible (set false or WAT_COORD_CLAIMS=0 for observe-only)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	healthcheckOnly := flag.Bool("healthcheck", false,
 		"probe the local web UI on -listen and exit 0 when healthy, 1 otherwise (for Docker HEALTHCHECK)")
@@ -200,9 +201,9 @@ func run() error {
 			"(web UI, config.json or WAT_PROVIDER / WAT_API_KEY)")
 	}
 
-	// Multi-transcriber coordination. Claims stay off until the M2 experiment
-	// on real phones proves they are invisible; observe-only mode (skip when
-	// a peer already posted a tagged transcription) is always on.
+	// Multi-transcriber coordination. Claims (V1 empty reaction) are on by
+	// default after M2 proved them invisible and 20/20 reliable (p95 950 ms);
+	// pass -coord-claims=false or WAT_COORD_CLAIMS=0 for observe-only mode.
 	var signals coord.Signals
 	if *claimMode {
 		signals = client
@@ -519,4 +520,16 @@ func envOr(name, def string) string {
 		return v
 	}
 	return def
+}
+
+func envBoolDefault(name string, def bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(name)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }
