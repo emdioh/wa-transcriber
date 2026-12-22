@@ -261,8 +261,9 @@ func Setup(ctx context.Context, o Options) error {
 	if err := o.mountBoot(ctx); err != nil {
 		o.Log.Warn("boot partition not mounted, wat.txt is ignored", "err", err)
 	}
-	// After /boot: hostname= in wat.txt overrides the read-only /etc/hostname.
+	// After /boot: hostname= and leds= in wat.txt override the read-only defaults.
 	o.setHostname()
+	o.configureLEDs()
 	o.loadModules(ctx)
 	o.registerHotplug()
 	o.reloadRegDB()
