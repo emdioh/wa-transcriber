@@ -28,6 +28,11 @@ country=IT
 # hostname: mDNS name, <hostname>.local (default wa).
 hostname=wa
 
+# leds: software-controlled on-board LEDs ("off" or "on", default "off").
+#       Turning them off silences heartbeat/activity blinking on always-on
+#       boards (Cubieboard green LED, BeagleBone Black user LEDs, Pi ACT LED).
+# leds=on
+
 # console: built-in read-only diagnostic console (no shell, no BusyBox).
 #          "off" | "serial" | "usb" | "hdmi" | "both" (serial+usb) | "all"
 #          (everything). "serial" is the UART header (/dev/ttyS0 on the
