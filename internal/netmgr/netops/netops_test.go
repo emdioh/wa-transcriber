@@ -706,3 +706,26 @@ func TestNL80211GetWiphyEncodeAndParse(t *testing.T) {
 		t.Fatalf("error wiphy dump = (done=%v errno=%d err=%v), want (true, 19, nil)", done, errno, err)
 	}
 }
+
+func TestNL80211ReloadRegDBEncoding(t *testing.T) {
+	const famID = 29
+	const seq = 99
+
+	req := encodeNL80211ReloadRegDB(famID, seq)
+	msgs, err := parseNLMessages(req)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("parseNLMessages(reload regdb): %v len=%d", err, len(msgs))
+	}
+	if msgs[0].Header.Type != famID {
+		t.Errorf("type = %d, want %d", msgs[0].Header.Type, famID)
+	}
+	if msgs[0].Header.Flags != nlmFRequest|nlmFAck {
+		t.Errorf("flags = 0x%x, want 0x%x", msgs[0].Header.Flags, nlmFRequest|nlmFAck)
+	}
+	if msgs[0].Header.Seq != seq {
+		t.Errorf("seq = %d, want %d", msgs[0].Header.Seq, seq)
+	}
+	if len(msgs[0].Data) != genlHdrLen || msgs[0].Data[0] != nl80211CmdReloadRegDB {
+		t.Fatalf("genl header = %x, want cmd=%d len=%d", msgs[0].Data, nl80211CmdReloadRegDB, genlHdrLen)
+	}
+}

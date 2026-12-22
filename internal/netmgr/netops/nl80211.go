@@ -20,6 +20,7 @@ const (
 	nl80211CmdNewWiphy          = 3
 	nl80211CmdGetStation        = 17
 	nl80211CmdNewStation        = 19
+	nl80211CmdReloadRegDB       = 126
 	nl80211AttrIfindex          = 3
 	nl80211AttrSupportedIftypes = 32
 	nl80211AttrSplitWiphyDump   = 174
@@ -155,6 +156,18 @@ func encodeNL80211GetWiphy(familyID uint16, ifindex int, seq uint32) []byte {
 	// body[2:4] = reserved (0)
 	b.addAttrUint32(nl80211AttrIfindex, uint32(ifindex))
 	b.addAttr(nl80211AttrSplitWiphyDump, nil)
+	return b.bytes()
+}
+
+// encodeNL80211ReloadRegDB encodes an NL80211_CMD_RELOAD_REGDB request asking
+// cfg80211 to re-read /lib/firmware/regulatory.db after the root filesystem is
+// mounted (needed when CONFIG_CFG80211=y probes before rootfs mount).
+func encodeNL80211ReloadRegDB(familyID uint16, seq uint32) []byte {
+	b := newNLBuilder(familyID, nlmFRequest|nlmFAck, seq, genlHdrLen)
+	body := b.body()
+	body[0] = nl80211CmdReloadRegDB
+	body[1] = 0 // version
+	// body[2:4] = reserved (0)
 	return b.bytes()
 }
 

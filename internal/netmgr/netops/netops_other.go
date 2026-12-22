@@ -26,3 +26,6 @@ func (unsupportedOps) ARPProbe(context.Context, string, net.HardwareAddr, net.IP
 }
 func (unsupportedOps) StationCount(string) (int, error) { return 0, ErrUnsupported }
 func (unsupportedOps) SupportsAP(string) (bool, error)  { return false, ErrUnsupported }
+
+// ReloadRegDB is unsupported on non-Linux platforms.
+func ReloadRegDB() error { return ErrUnsupported }

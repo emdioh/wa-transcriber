@@ -168,4 +168,118 @@ func TestSetupRunsHotplugAndColdplugAlongsideWatchdog(t *testing.T) {
 	if got := string(mustRead(t, hotplug)); got != helper+"\n" {
 		t.Errorf("hotplug sysctl = %q, want %q", got, helper+"\n")
 	}
+	if m.regDBReloads != 1 {
+		t.Errorf("Setup ReloadRegDB calls = %d, want 1", m.regDBReloads)
+	}
+}
+
+func TestReprobeUnboundUSBWritesOnlyUnboundInterfaces(t *testing.T) {
+	m := newFakeMachine(t)
+	o := m.options().withDefaults()
+
+	usbDir := filepath.Join(m.sysDir, "bus", "usb", "devices")
+	probeFile := filepath.Join(m.sysDir, "bus", "usb", "drivers_probe")
+	writeFile(t, probeFile, nil)
+
+	// Unbound WiFi interface (e.g. rtl8xxxu failed pre-rootfs firmware load): must be reprobed.
+	writeFile(t, filepath.Join(usbDir, "1-1.2:1.0", "modalias"),
+		[]byte("usb:v2357p0109d0200dc00dsc00dp00icFFiscFFipFFin00\n"))
+	// Already-bound interface (e.g. smsc95xx eth0): has a driver symlink, must be skipped.
+	writeFile(t, filepath.Join(usbDir, "1-1.1:1.0", "modalias"),
+		[]byte("usb:v0424pEC00d0200dcFFdsc00dp01icFFisc00ipFFin00\n"))
+	driverTarget := filepath.Join(m.sysDir, "bus", "usb", "drivers", "smsc95xx")
+	if err := os.MkdirAll(driverTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(driverTarget, filepath.Join(usbDir, "1-1.1:1.0", "driver")); err != nil {
+		t.Fatal(err)
+	}
+	// Symlinked unbound interface (as in real sysfs): must be reprobed.
+	realDev := filepath.Join(m.sysDir, "devices", "platform", "usb", "1-1.3:1.0")
+	writeFile(t, filepath.Join(realDev, "modalias"),
+		[]byte("usb:v0E8Dp7612d0100dc00dsc00dp00icFFiscFFipFFin00\n"))
+	if err := os.Symlink(realDev, filepath.Join(usbDir, "1-1.3:1.0")); err != nil {
+		t.Fatal(err)
+	}
+	// Non-interface node (no colon in name): must be skipped even if it had a modalias.
+	writeFile(t, filepath.Join(usbDir, "1-1", "modalias"), []byte("usb:v0424p9514\n"))
+
+	// Built-in drivers image: modprobe does not exist, yet reprobe still runs!
+	m.runFunc = func(_, _ string, _ []string) error {
+		return fmt.Errorf("modprobe: %w", exec.ErrNotFound)
+	}
+	var probed []string
+	o.writeSysfs = func(path, val string) error {
+		if path != probePathForTest(m.sysDir) {
+			t.Errorf("unexpected sysfs path %q", path)
+		}
+		probed = append(probed, val)
+		if val == "1-1.2:1.0" {
+			// Verify an error on one interface doesn't block subsequent interfaces.
+			return errors.New("no such device")
+		}
+		return nil
+	}
+
+	o.coldplugUSB(context.Background())
+
+	want := []string{"1-1.2:1.0", "1-1.3:1.0"}
+	if !reflect.DeepEqual(probed, want) {
+		t.Fatalf("drivers_probe writes = %v, want %v", probed, want)
+	}
+}
+
+func TestReprobeUnboundUSBUsesRealSysfsWrite(t *testing.T) {
+	m := newFakeMachine(t)
+	o := m.options().withDefaults()
+
+	usbDir := filepath.Join(m.sysDir, "bus", "usb", "devices")
+	probeFile := probePathForTest(m.sysDir)
+	writeFile(t, probeFile, nil)
+	writeFile(t, filepath.Join(usbDir, "1-1.2:1.0", "modalias"), []byte("usb:v2357p0109\n"))
+
+	o.reprobeUnboundUSB(context.Background())
+
+	if got := string(mustRead(t, probeFile)); got != "1-1.2:1.0" {
+		t.Fatalf("drivers_probe content = %q, want %q", got, "1-1.2:1.0")
+	}
+}
+
+func TestReprobeUnboundUSBMissingProbeFileIsNoop(t *testing.T) {
+	m := newFakeMachine(t)
+	o := m.options().withDefaults()
+
+	usbDir := filepath.Join(m.sysDir, "bus", "usb", "devices")
+	writeFile(t, filepath.Join(usbDir, "1-1.2:1.0", "modalias"), []byte("usb:v2357p0109\n"))
+
+	called := false
+	o.writeSysfs = func(string, string) error {
+		called = true
+		return nil
+	}
+
+	o.reprobeUnboundUSB(context.Background())
+
+	if called {
+		t.Fatal("expected no writes when drivers_probe is absent")
+	}
+	if _, err := os.Stat(probePathForTest(m.sysDir)); !os.IsNotExist(err) {
+		t.Fatalf("drivers_probe should not be created when absent, err = %v", err)
+	}
+}
+
+func TestReloadRegDBBestEffort(t *testing.T) {
+	m := newFakeMachine(t)
+	m.regDBErr = errors.New("no nl80211")
+	o := m.options().withDefaults()
+
+	// Should not panic or fail Setup when cfg80211 is unavailable.
+	o.reloadRegDB()
+	if m.regDBReloads != 1 {
+		t.Fatalf("ReloadRegDB calls = %d, want 1", m.regDBReloads)
+	}
+}
+
+func probePathForTest(sysDir string) string {
+	return filepath.Join(sysDir, "bus", "usb", "drivers_probe")
 }
