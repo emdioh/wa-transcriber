@@ -36,7 +36,22 @@ jobs:
       - name: Manifest
         run: go run ./tools/wat-manifest -dist dist -version "$GITHUB_REF_NAME" -out dist/manifest.json
 
+      # Skip overwriting binaries/manifest when the release was already
+      # built and signed locally (e.g. via `make release KEY=...`).
+      - name: Check if already signed
+        id: signed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'manifest.json.ed25519'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${GITHUB_REF_NAME} already has manifest.json.ed25519; keeping locally signed assets."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish release
+        if: steps.signed.outputs.skip != 'true'
         uses: softprops/action-gh-release@v3
         with:
           files: |

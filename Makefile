@@ -14,7 +14,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILDTIME) \
 GOBUILD := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 PKG := ./cmd/wa-transcriber
 
-.PHONY: build build-arm6 build-arm7 build-arm64 build-amd64 dist test vet docker sign-manifest serialrun
+.PHONY: build build-arm6 build-arm7 build-arm64 build-amd64 dist test vet docker sign-manifest release serialrun
 
 build:
 	$(GOBUILD) -o wa-transcriber $(PKG)
@@ -75,7 +75,7 @@ repo=`gh repo view --json nameWithOwner -q .nameWithOwner`; \
 echo "downloading manifest.json from release $(VERSION)"; \
 gh release download "$(VERSION)" --repo "$$repo" --pattern manifest.json --dir "$$tmp"; \
 echo "signing with $(KEY)"; \
-go run ./tools/wat-sign -key "$(KEY)" -in "$$tmp/manifest.json" -out "$$tmp/manifest.json.ed25519"; \
+go run ./tools/wat-sign -key "$(KEY)" -pubkey release/update-pubkey.txt -in "$$tmp/manifest.json" -out "$$tmp/manifest.json.ed25519"; \
 echo "uploading manifest.json.ed25519 to release $(VERSION)"; \
 gh release upload "$(VERSION)" --repo "$$repo" --clobber "$$tmp/manifest.json.ed25519"; \
 echo "done: release $(VERSION) now has a signed manifest"
@@ -83,3 +83,14 @@ endef
 
 sign-manifest:
 	@$(SIGN_MANIFEST_SH)
+
+# Build all four Linux binaries, generate manifest.json, sign it offline
+# (verifying against release/update-pubkey.txt), tag and publish the GitHub
+# release in one command:
+#
+#   make release KEY=$HOME/wat-update.key                # auto-bumps patch tag
+#   make release VERSION=v0.3.1 KEY=$HOME/wat-update.key # explicit version
+#   make release VERSION=v0.4.0 KEY=$HOME/wat-update.key MIN_FROM=v0.3.0
+RELEASE_VERSION := $(if $(filter command line environment,$(origin VERSION)),$(VERSION),)
+release:
+	@sh tools/release-binary.sh "$(KEY)" "$(RELEASE_VERSION)" "$(MIN_FROM)" "$(IMAGES)"
