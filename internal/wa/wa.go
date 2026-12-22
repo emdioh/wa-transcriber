@@ -467,6 +467,13 @@ func convert(v *events.Message) *bot.Message {
 	if a := msg.GetAudioMessage(); isVoice(a) {
 		m.Voice = a
 	}
+	// A bare SenderKeyDistributionMessage (<enc type="msg">) is dispatched by
+	// whatsmeow alongside the real group payload (<enc type="skmsg">) with the
+	// same message ID; ignore it so it never interferes with the real event.
+	if msg.GetSenderKeyDistributionMessage() != nil &&
+		m.Voice == nil && m.Claim == nil && m.TranscriptionOf == "" && m.Text == "" {
+		return nil
+	}
 	return m
 }
 

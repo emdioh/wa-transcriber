@@ -240,6 +240,10 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 		b.Status.MessageSeen(m.Time)
 	}
 	isCoord := m.Claim != nil || m.TranscriptionOf != ""
+	isCmd := m.FromMe && strings.HasPrefix(strings.TrimSpace(m.Text), "!")
+	if !isCoord && m.Voice == nil && !isCmd {
+		return
+	}
 	if m.IsEdit || !b.recent(m.Time) {
 		if isCoord {
 			b.log().Info("coord: signal dropped by filter", "id", m.ID, "chat", m.Chat,
@@ -249,7 +253,7 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 	}
 	if !b.firstTime(m.Chat.String() + "/" + m.ID) {
 		if isCoord {
-			b.log().Info("coord: signal dropped as duplicate", "id", m.ID, "chat", m.Chat)
+			b.log().Debug("coord: duplicate signal ignored", "id", m.ID, "chat", m.Chat)
 		}
 		return
 	}
@@ -272,9 +276,6 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 				} else {
 					b.Coord.ObserveClaim(chat, m.Claim.VoiceID, sender, m.Time)
 				}
-			} else {
-				b.log().Info("coord: claim ignored (from_me)", "id", m.ID, "chat", m.Chat,
-					"voice_id", m.Claim.VoiceID, "sender", m.Sender)
 			}
 			return
 		}
@@ -286,9 +287,6 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 				} else {
 					b.Coord.ObserveTranscription(m.Chat, m.TranscriptionOf, m.Sender)
 				}
-			} else {
-				b.log().Info("coord: transcription ignored (from_me)", "id", m.ID, "chat", m.Chat,
-					"voice_id", m.TranscriptionOf, "sender", m.Sender)
 			}
 			return
 		}
@@ -296,7 +294,7 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 	switch {
 	case m.Voice != nil:
 		b.onVoice(ctx, m)
-	case m.FromMe && strings.HasPrefix(strings.TrimSpace(m.Text), "!"):
+	case isCmd:
 		b.onCommand(ctx, m)
 	}
 }

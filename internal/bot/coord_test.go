@@ -189,3 +189,53 @@ func (c *captureCoord) ObserveClaim(chat types.JID, voiceID string, from types.J
 }
 func (c *captureCoord) ObserveTranscription(types.JID, string, types.JID) {}
 func (c *captureCoord) Counters() (uint64, uint64, uint64, string)        { return 0, 0, 0, "claim" }
+
+func TestEmptyEnvelopeSameIDDoesNotShadowClaimOrTranscription(t *testing.T) {
+	// Reproduces a whatsmeow group-E2EE dispatch sequence: an incoming group
+	// stanza with both a SenderKeyDistributionMessage (<enc type="msg">) and
+	// the real payload (<enc type="skmsg">) fires two events with the same ID.
+	// The empty first envelope must not poison b.seen and drop the real signal.
+	e, co, tr := coordEnv(t)
+	_ = e.bot.Config.Update(func(c *config.Config) { c.Transcription.Global = true })
+
+	// 1. Claim shadowed by an empty envelope with the same message ID.
+	envClaim := e.msg(friend, false, "")
+	envClaim.ID = "SHARED_CLAIM_ID"
+	e.bot.Handle(context.Background(), envClaim)
+
+	realClaim := e.msg(friend, false, "")
+	realClaim.ID = "SHARED_CLAIM_ID"
+	realClaim.Claim = &ClaimInfo{VoiceID: "VOICE_A", Chat: friend, Sender: friend}
+	e.bot.Handle(context.Background(), realClaim)
+
+	if len(co.claims) != 1 || co.claims[0] != "VOICE_A" {
+		t.Fatalf("claims = %v, want [VOICE_A]", co.claims)
+	}
+
+	// 2. Tagged transcription shadowed by an empty envelope with the same ID.
+	envReply := e.msg(friend, false, "")
+	envReply.ID = "SHARED_REPLY_ID"
+	e.bot.Handle(context.Background(), envReply)
+
+	realReply := e.msg(friend, false, "🎤 hello")
+	realReply.ID = "SHARED_REPLY_ID"
+	realReply.TranscriptionOf = "VOICE_A"
+	e.bot.Handle(context.Background(), realReply)
+
+	if len(co.transcr) != 1 || co.transcr[0] != "VOICE_A" {
+		t.Fatalf("transcriptions = %v, want [VOICE_A]", co.transcr)
+	}
+
+	// 3. Voice note shadowed by an empty envelope with the same ID.
+	envVoice := e.msg(friend, false, "")
+	envVoice.ID = "SHARED_VOICE_ID"
+	e.bot.Handle(context.Background(), envVoice)
+
+	realVoice := e.voice(friend, false)
+	realVoice.ID = "SHARED_VOICE_ID"
+	e.bot.Handle(context.Background(), realVoice)
+
+	if len(tr.got) != 1 {
+		t.Fatalf("transcribed = %d, want 1", len(tr.got))
+	}
+}
