@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/emdioh/wa-transcriber/internal/config"
+	"github.com/emdioh/wa-transcriber/internal/netmgr/mdns"
 	"github.com/emdioh/wa-transcriber/internal/status"
 )
 
@@ -541,5 +543,79 @@ func TestManagedAPPolicyPersistsAcrossRestarts(t *testing.T) {
 	}
 	if got := m3.APPolicy(); got != APAlways {
 		t.Fatalf("after second restart APPolicy = %q, want always", got)
+	}
+}
+
+func TestManagedMDNSHostnamePeersAndWithHTTPPort(t *testing.T) {
+	watTxt := filepath.Join(t.TempDir(), "wat.txt")
+	if err := os.WriteFile(watTxt, []byte("hostname=office\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := newManaged(mustWifiStore(t), func() []status.Addr {
+		return []status.Addr{{Interface: "eth0", IP: "192.168.1.10"}}
+	}, func() bool { return true }, testLogger())
+	m.base = testSysfs(t)
+	m.ops = newFakeOps()
+	m.watTxtPath = watTxt
+	WithHTTPPort(8080)(m)
+
+	// Before Start, MDNSHostname is empty.
+	if got := m.MDNSHostname(); got != "" {
+		t.Fatalf("before Start MDNSHostname = %q, want empty", got)
+	}
+
+	// Capture responder via injectable mdnsListen instead of binding port 5353.
+	m.mdnsListen = func(ctx context.Context, _ *mdns.Responder, _ func() []mdns.Iface, _ *slog.Logger) error {
+		<-ctx.Done()
+		return nil
+	}
+	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Optional interface check used by cmd/wa-transcriber.
+	var mgr Manager = m
+	h, ok := mgr.(interface{ MDNSHostname() string })
+	if !ok {
+		t.Fatalf("%T does not implement MDNSHostname() string", mgr)
+	}
+	if got := h.MDNSHostname(); got != "office.local" {
+		t.Fatalf("MDNSHostname = %q, want office.local", got)
+	}
+
+	// Simulate a rename and an observed LAN peer on the responder.
+	m.mu.Lock()
+	resp := m.mdnsResp
+	m.mu.Unlock()
+	if resp == nil || resp.Port != 8080 {
+		t.Fatalf("responder = %+v, want Port=8080", resp)
+	}
+	resp.SetOwnIPs([]net.IP{net.IPv4(192, 168, 1, 10)})
+	resp.Rename() // office -> office-2
+
+	peer := &mdns.Responder{Name: "wa", Port: 80}
+	pkt, err := peer.Announce(net.IPv4(192, 168, 1, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Observe(pkt, time.Now())
+
+	if got := m.MDNSHostname(); got != "office-2.local" {
+		t.Fatalf("after rename MDNSHostname = %q, want office-2.local", got)
+	}
+	st := m.Status()
+	if st.Hostname != "office-2.local" {
+		t.Fatalf("Status().Hostname = %q, want office-2.local", st.Hostname)
+	}
+	if len(st.Peers) != 1 {
+		t.Fatalf("Status().Peers = %+v, want 1 peer", st.Peers)
+	}
+	if st.Peers[0].Name != "wa" || st.Peers[0].Host != "wa.local" || st.Peers[0].Port != 80 ||
+		st.Peers[0].URL != "http://wa.local/" || strings.Join(st.Peers[0].IPs, ",") != "192.168.1.20" {
+		t.Fatalf("Status().Peers[0] = %+v", st.Peers[0])
 	}
 }

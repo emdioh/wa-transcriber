@@ -31,7 +31,8 @@ func (b *Bot) statusText() string {
 		configured = b.Transcriber.Describe()
 	}
 	fmt.Fprintf(&sb, b.t(msgStatusTranscription),
-		configured, b.onoff(tr.Global), len(tr.Chats))
+		configured, b.onoff(tr.Global), len(tr.OverriddenKeys()))
+	fmt.Fprintf(&sb, b.t(msgStatusDelivery), b.deliveryLabel(tr.Delivery))
 	fmt.Fprintf(&sb, b.t(msgStatusUptime), now.Sub(s.Started).Round(time.Second))
 	if b.Coord != nil {
 		claims, stoodDown, tookOver, mode := b.Coord.Counters()

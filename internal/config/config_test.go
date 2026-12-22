@@ -295,3 +295,135 @@ func TestNormalizeAPPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliveryDefaultsAndEffective(t *testing.T) {
+	tr := Transcription{}
+	if got := tr.EffectiveDelivery("pn@s.whatsapp.net", "123@lid"); got != DeliveryChat {
+		t.Fatalf("empty config EffectiveDelivery = %q, want %q", got, DeliveryChat)
+	}
+	tr.Delivery = DeliverySelf
+	if got := tr.EffectiveDelivery("pn@s.whatsapp.net"); got != DeliverySelf {
+		t.Fatalf("global self EffectiveDelivery = %q, want %q", got, DeliverySelf)
+	}
+	tr.ChatDelivery = map[string]string{
+		"123@lid": DeliveryLocal,
+		"pn2":     DeliveryChat,
+	}
+	if got := tr.EffectiveDelivery("pn@s.whatsapp.net", "123@lid"); got != DeliveryLocal {
+		t.Fatalf("alt key override EffectiveDelivery = %q, want %q", got, DeliveryLocal)
+	}
+	if got := tr.EffectiveDelivery("pn2", "123@lid"); got != DeliveryChat {
+		t.Fatalf("first matching key must win: got %q, want %q", got, DeliveryChat)
+	}
+	if got, ok := tr.DeliveryOverride("pn@s.whatsapp.net", "123@lid"); !ok || got != DeliveryLocal {
+		t.Fatalf("DeliveryOverride = (%q, %v), want (%q, true)", got, ok, DeliveryLocal)
+	}
+	if got, ok := tr.DeliveryOverride("unknown"); ok || got != "" {
+		t.Fatalf("DeliveryOverride(unknown) = (%q, %v), want (\"\", false)", got, ok)
+	}
+	// Unknown in-memory values normalize safely to DeliveryChat.
+	if got := (Transcription{Delivery: "bogus"}).EffectiveDelivery("x"); got != DeliveryChat {
+		t.Fatalf("bogus global EffectiveDelivery = %q, want %q", got, DeliveryChat)
+	}
+}
+
+func TestDeliveryPersistReloadAndClone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Defaults omit delivery fields on disk.
+	if err := s.Update(func(c *Config) { c.PublicURL = "http://x" }); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "delivery") {
+		t.Fatalf("empty delivery fields written to disk:\n%s", raw)
+	}
+
+	if err := s.Update(func(c *Config) {
+		c.Transcription.Delivery = DeliverySelf
+		c.Transcription.ChatDelivery = map[string]string{"a@s.whatsapp.net": DeliveryLocal}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Get() returns a deep copy of ChatDelivery.
+	cp := s.Get()
+	cp.Transcription.ChatDelivery["a@s.whatsapp.net"] = DeliveryChat
+	if got := s.Get().Transcription.ChatDelivery["a@s.whatsapp.net"]; got != DeliveryLocal {
+		t.Fatalf("mutating Get() copy mutated store: %q", got)
+	}
+
+	again, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := again.Get().Transcription
+	if got.Delivery != DeliverySelf || got.ChatDelivery["a@s.whatsapp.net"] != DeliveryLocal {
+		t.Fatalf("reloaded = %+v", got)
+	}
+
+	// OverriddenKeys combines Chats and ChatDelivery.
+	_ = s.Update(func(c *Config) {
+		c.Transcription.Chats = map[string]bool{"b@s.whatsapp.net": true}
+	})
+	keys := s.Get().Transcription.OverriddenKeys()
+	if !keys["a@s.whatsapp.net"] || !keys["b@s.whatsapp.net"] || len(keys) != 2 {
+		t.Fatalf("OverriddenKeys = %v", keys)
+	}
+}
+
+func TestDeliveryValidation(t *testing.T) {
+	for _, valid := range []string{"", DeliveryChat, DeliverySelf, DeliveryLocal} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(`{"transcription":{"delivery":"`+valid+`"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err != nil {
+			t.Fatalf("delivery=%q rejected: %v", valid, err)
+		}
+	}
+
+	// Invalid global delivery in JSON.
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"transcription":{"delivery":"email"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "transcription.delivery") {
+		t.Fatalf("unknown delivery accepted on Open: %v", err)
+	}
+
+	// Invalid per-chat delivery in JSON.
+	path2 := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path2, []byte(`{"transcription":{"chat_delivery":{"a@s.whatsapp.net":"sms"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path2); err == nil || !strings.Contains(err.Error(), "chat_delivery") {
+		t.Fatalf("unknown chat_delivery accepted on Open: %v", err)
+	}
+
+	// Invalid values rejected in Update without mutating store.
+	s, err := Open(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(c *Config) { c.Transcription.Delivery = "bogus" }); err == nil {
+		t.Fatal("Update accepted invalid global delivery")
+	}
+	if s.Get().Transcription.Delivery != "" {
+		t.Fatalf("failed Update mutated store: %q", s.Get().Transcription.Delivery)
+	}
+	if err := s.Update(func(c *Config) {
+		c.Transcription.ChatDelivery = map[string]string{"x": "bogus"}
+	}); err == nil {
+		t.Fatal("Update accepted invalid chat_delivery")
+	}
+	if len(s.Get().Transcription.ChatDelivery) != 0 {
+		t.Fatalf("failed Update mutated chat_delivery: %v", s.Get().Transcription.ChatDelivery)
+	}
+}

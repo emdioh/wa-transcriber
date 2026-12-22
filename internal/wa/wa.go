@@ -4,6 +4,7 @@
 package wa
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -47,6 +48,13 @@ type Options struct {
 	Status *status.Tracker
 	// QROut receives a terminal rendering of pairing QR codes (nil: none).
 	QROut io.Writer
+	// ConsoleOut receives pairing QR codes and URLs on an additional console
+	// such as HDMI /dev/tty1 (nil: none).
+	ConsoleOut io.Writer
+	// DisplayURLs returns the device's current web UI URLs (such as
+	// http://wa.local/ and http://<ip>/) to print alongside every pairing QR
+	// code refresh (nil: none).
+	DisplayURLs func() []string
 	// Experiments enables M2 experiment probe sending and probe-rx logging (WAT_EXPERIMENTS=1).
 	Experiments bool
 }
@@ -202,6 +210,14 @@ func (c *Client) pairOnce(ctx context.Context) error {
 		c.pairMu.Unlock()
 		c.setPairing("")
 	}()
+	return c.consumeQRChannel(ctx, ch, phone)
+}
+
+func (c *Client) consumeQRChannel(ctx context.Context, ch <-chan whatsmeow.QRChannelItem, phone string) error {
+	log := c.log
+	if log == nil {
+		log = slog.Default()
+	}
 	first := true
 	for item := range ch {
 		switch item.Event {
@@ -213,7 +229,7 @@ func (c *Client) pairOnce(ctx context.Context) error {
 				c.pairMu.Unlock()
 				if phone != "" {
 					if err := c.requestCode(ctx, phone); err != nil {
-						c.log.Error("pairing code request failed", "err", err)
+						log.Error("pairing code request failed", "err", err)
 					}
 				}
 			}
@@ -222,26 +238,69 @@ func (c *Client) pairOnce(ctx context.Context) error {
 			c.pairMu.Unlock()
 			if !codeOnScreen {
 				c.setPairing("qr:" + item.Code)
-				c.log.Info("scan the QR code: WhatsApp → Linked devices → Link a device", "expires_in", item.Timeout)
-				if c.opts.QROut != nil {
-					qrterminal.GenerateHalfBlock(item.Code, qrterminal.L, c.opts.QROut)
-				}
+				log.Info("scan the QR code: WhatsApp → Linked devices → Link a device", "expires_in", item.Timeout)
+				c.printPairingQR(item.Code)
 			}
 		case whatsmeow.QRChannelSuccess.Event:
-			c.log.Info("paired", "jid", c.cli.Store.ID)
+			var jid any
+			if c.cli != nil && c.cli.Store != nil {
+				jid = c.cli.Store.ID
+			}
+			log.Info("paired", "jid", jid)
 			return nil
 		case whatsmeow.QRChannelTimeout.Event:
 			return errPairTimeout
 		case whatsmeow.QRChannelEventError:
 			return fmt.Errorf("pairing error: %w", item.Error)
 		default:
-			c.log.Info("pairing event", "event", item.Event)
+			log.Info("pairing event", "event", item.Event)
 		}
 	}
-	if c.Paired() {
+	if c.cli != nil && c.Paired() {
 		return nil
 	}
 	return errors.New("pairing channel closed")
+}
+
+// printPairingQR renders code together with the device's current web UI URLs
+// into a single buffer and writes it atomically to QROut and ConsoleOut so the
+// URLs are reprinted on every QR refresh and never scroll off screen while
+// unpaired.
+func (c *Client) printPairingQR(code string) {
+	if c.opts.QROut == nil && c.opts.ConsoleOut == nil {
+		return
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('\n')
+	qrterminal.GenerateHalfBlock(code, qrterminal.L, &buf)
+	if c.opts.DisplayURLs != nil {
+		writePairingURLs(&buf, c.opts.DisplayURLs())
+	}
+	payload := buf.Bytes()
+	if c.opts.QROut != nil {
+		_, _ = c.opts.QROut.Write(payload)
+	}
+	if c.opts.ConsoleOut != nil {
+		_, _ = c.opts.ConsoleOut.Write(payload)
+	}
+}
+
+func writePairingURLs(w io.Writer, urls []string) {
+	var valid []string
+	for _, u := range urls {
+		if u = strings.TrimSpace(u); u != "" {
+			valid = append(valid, u)
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "----------------------------------------")
+	fmt.Fprintln(w, "WA Transcriber Web UI:")
+	for _, u := range valid {
+		fmt.Fprintf(w, "  %s\n", u)
+	}
+	fmt.Fprintln(w, "----------------------------------------")
 }
 
 // qrChanCache keeps the pairing QR channel across connect attempts.
@@ -400,17 +459,41 @@ func (c *Client) onEvent(evt any) {
 	}
 }
 
-// convert hooks M2 experiment logging (when enabled) before converting v, and
-// resolves LID claim senders to phone-number JIDs when known so peers hash
-// identical JIDs for crossing-claim tie-breaking.
+// convert hooks M2 experiment logging (when enabled) before converting v,
+// resolves LID senders to phone-number JIDs when known, and enriches
+// SenderName from the local contacts store when available.
 func (c *Client) convert(v *events.Message) *bot.Message {
 	if c.opts.Experiments {
 		c.logProbeRx(v)
 	}
 	m := convert(v)
-	if m != nil && m.Claim != nil && m.Claim.Sender.Server == types.HiddenUserServer &&
-		c.cli != nil && c.cli.Store != nil && c.cli.Store.LIDs != nil {
-		m.Claim.Sender = c.CanonicalChat(context.Background(), m.Claim.Sender)
+	if m == nil || c.cli == nil || c.cli.Store == nil {
+		return m
+	}
+	ctx := context.Background()
+	if m.Claim != nil && m.Claim.Sender.Server == types.HiddenUserServer && c.cli.Store.LIDs != nil {
+		m.Claim.Sender = c.CanonicalChat(ctx, m.Claim.Sender)
+	}
+	senderJID := m.Sender.ToNonAD()
+	if m.SenderJID != "" {
+		if parsed, err := types.ParseJID(m.SenderJID); err == nil && !parsed.IsEmpty() {
+			senderJID = parsed.ToNonAD()
+		}
+	}
+	if senderJID.Server == types.HiddenUserServer && c.cli.Store.LIDs != nil {
+		if canon := c.CanonicalChat(ctx, senderJID); !canon.IsEmpty() {
+			senderJID = canon.ToNonAD()
+			m.SenderJID = senderJID.String()
+		}
+	}
+	if c.cli.Store.Contacts != nil && !senderJID.IsEmpty() {
+		name := strings.TrimSpace(c.ChatName(ctx, senderJID))
+		if name == "" && !m.Sender.IsEmpty() && m.Sender.ToNonAD() != senderJID {
+			name = strings.TrimSpace(c.ChatName(ctx, m.Sender.ToNonAD()))
+		}
+		if name != "" {
+			m.SenderName = name
+		}
 	}
 	return m
 }
@@ -425,21 +508,30 @@ func convert(v *events.Message) *bot.Message {
 	if msg == nil {
 		return nil
 	}
+	sender := info.Sender.ToNonAD()
+	if sender.Server != types.DefaultUserServer && info.SenderAlt.Server == types.DefaultUserServer {
+		sender = info.SenderAlt.ToNonAD()
+	}
 	m := &bot.Message{
-		Chat:    info.Chat,
-		Sender:  info.Sender,
-		ID:      info.ID,
-		FromMe:  info.IsFromMe,
-		IsGroup: info.IsGroup,
-		IsEdit:  v.IsEdit,
-		Time:    info.Timestamp,
-		Raw:     msg,
+		Chat:       info.Chat,
+		Sender:     info.Sender,
+		SenderName: strings.TrimSpace(info.PushName),
+		ID:         info.ID,
+		FromMe:     info.IsFromMe,
+		IsGroup:    info.IsGroup,
+		IsEdit:     v.IsEdit,
+		Time:       info.Timestamp,
+		Raw:        msg,
+	}
+	if !sender.IsEmpty() {
+		m.SenderJID = sender.String()
 	}
 	if !info.IsGroup {
 		if info.IsFromMe {
 			m.ChatAlt = info.RecipientAlt
 		} else {
 			m.ChatAlt = info.SenderAlt
+			m.ChatName = info.PushName
 		}
 	}
 	switch {
@@ -550,6 +642,24 @@ func (c *Client) DownloadAudio(ctx context.Context, a *waE2E.AudioMessage) ([]by
 }
 
 // -- bot.Messenger ----------------------------------------------------------
+
+var (
+	_ bot.Messenger     = (*Client)(nil)
+	_ bot.ChatMeta      = (*Client)(nil)
+	_ bot.SelfMessenger = (*Client)(nil)
+)
+
+// SendSelf sends a plain text message to the owner's "Message yourself" chat.
+func (c *Client) SendSelf(ctx context.Context, text string) error {
+	if c.cli == nil || c.cli.Store == nil || c.cli.Store.ID == nil {
+		return errors.New("self-chat unavailable: device is not paired")
+	}
+	selfJID := c.cli.Store.ID.ToNonAD()
+	_, err := c.cli.SendMessage(ctx, selfJID, &waE2E.Message{
+		Conversation: proto.String(text),
+	})
+	return err
+}
 
 // Reply posts text in chat quoting q.
 func (c *Client) Reply(ctx context.Context, chat types.JID, q bot.Quote, text string) error {

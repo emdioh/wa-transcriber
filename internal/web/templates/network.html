@@ -1,6 +1,7 @@
 {{define "content"}}
 <section class="card">
   <h2>Interfaces</h2>
+  {{with .Hostname}}<p>Hostname: <code>{{.}}</code></p>{{end}}
   {{if .Interfaces}}
   <table>
     <tr><th>Interface</th><th>Kind</th><th>State</th><th>Addresses</th><th>Network</th></tr>
@@ -15,8 +16,24 @@
     {{end}}
   </table>
   {{else}}<p>No network interface.</p>{{end}}
-  {{if .InAPMode}}<p>Setup access point running. Open <code>http://192.168.4.1/</code> or <code>http://wa.local/</code>.</p>{{end}}
+  {{if .InAPMode}}<p>Setup access point running. Open <code>http://192.168.4.1/</code> or <code>http://{{if .Hostname}}{{.Hostname}}{{else}}wa.local{{end}}/</code>.</p>{{end}}
 </section>
+
+{{if .Peers}}
+<section class="card">
+  <h2>Other devices on this network</h2>
+  <table>
+    <tr><th>Device</th><th>Address</th><th>IP</th></tr>
+    {{range .Peers}}
+    <tr>
+      <td>{{.Name}}</td>
+      <td>{{if .URL}}<a href="{{.URL}}">{{.Host}}</a>{{else}}<code>{{.Host}}</code>{{end}}</td>
+      <td>{{if .IPs}}<code>{{join .IPs ", "}}</code>{{else}}—{{end}}</td>
+    </tr>
+    {{end}}
+  </table>
+</section>
+{{end}}
 
 {{if .Managed}}
 <section class="card">

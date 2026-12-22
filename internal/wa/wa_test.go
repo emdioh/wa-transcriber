@@ -1,6 +1,7 @@
 package wa
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -248,5 +249,75 @@ func TestConvertIgnoresSenderKeyDistributionEnvelope(t *testing.T) {
 	}
 	if m := convert(evt); m != nil {
 		t.Fatalf("convert(SKDM-only envelope) = %+v, want nil", m)
+	}
+}
+
+func TestConvertPushNameOnlyForIncomingDirectChat(t *testing.T) {
+	group := types.NewJID("120363435027523436", types.GroupServer)
+
+	inDM := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: friend, Sender: friend, IsFromMe: false, IsGroup: false},
+			PushName:      "Anna",
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hi")},
+	}
+	if m := convert(inDM); m == nil || m.ChatName != "Anna" {
+		t.Fatalf("incoming DM ChatName = %+v, want Anna", m)
+	}
+
+	outDM := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: friend, Sender: me, IsFromMe: true, IsGroup: false},
+			PushName:      "Owner",
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hi")},
+	}
+	if m := convert(outDM); m == nil || m.ChatName != "" {
+		t.Fatalf("outgoing DM must not set ChatName to owner PushName: %+v", m)
+	}
+
+	inGroup := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: group, Sender: friend, IsFromMe: false, IsGroup: true},
+			PushName:      "Anna",
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hi")},
+	}
+	if m := convert(inGroup); m == nil || m.ChatName != "" {
+		t.Fatalf("group message must not set ChatName to sender PushName: %+v", m)
+	}
+}
+
+func TestConvertPopulatesSenderNameAndCanonicalJID(t *testing.T) {
+	group := types.NewJID("120363435027523436", types.GroupServer)
+	evt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:      group,
+				Sender:    lid,
+				SenderAlt: friend,
+				IsGroup:   true,
+			},
+			PushName: "  Alice  ",
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hi")},
+	}
+	m := convert(evt)
+	if m == nil {
+		t.Fatal("convert returned nil")
+	}
+	if m.SenderName != "Alice" {
+		t.Fatalf("SenderName = %q, want Alice", m.SenderName)
+	}
+	if m.SenderJID != friend.String() {
+		t.Fatalf("SenderJID = %q, want %q", m.SenderJID, friend.String())
+	}
+}
+
+func TestSendSelfUnpairedReturnsError(t *testing.T) {
+	c := &Client{}
+	if err := c.SendSelf(context.Background(), "hello"); err == nil {
+		t.Fatal("SendSelf on unpaired client must return an error")
 	}
 }

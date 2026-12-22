@@ -18,6 +18,8 @@ import (
 type fakeNet struct {
 	interfaces          []netmgr.Interface
 	apUnavailableReason string
+	hostname            string
+	peers               []netmgr.Peer
 	nets                []netmgr.Network
 	saved               []netmgr.SavedNetwork
 	policy              netmgr.APPolicy
@@ -33,6 +35,8 @@ func (f *fakeNet) Status() netmgr.Status {
 	return netmgr.Status{
 		Interfaces:          f.interfaces,
 		APUnavailableReason: f.apUnavailableReason,
+		Hostname:            f.hostname,
+		Peers:               f.peers,
 	}
 }
 func (f *fakeNet) Scan(context.Context) ([]netmgr.Network, error) {
@@ -327,5 +331,93 @@ func TestNetworkPolicyPersistsAcrossRestart(t *testing.T) {
 	_, _, body = h2.get(h2.c, "/network")
 	if !strings.Contains(body, `<option value="never" selected>`) {
 		t.Fatalf("saved AP policy not selected after restart:\n%s", body)
+	}
+}
+
+func TestHostnameAndPeersShownOnStatusAndNetworkPages(t *testing.T) {
+	h, nm := newNetHarness(t)
+	nm.hostname = "wa-2.local"
+	nm.interfaces = []netmgr.Interface{
+		{Name: "eth0", Kind: netmgr.KindEthernet, State: netmgr.StateUp, IPs: []string{"192.168.1.11"}},
+	}
+
+	// With no peers, hostname is shown and "Other devices" section is hidden.
+	_, _, netBody := h.get(h.c, "/network")
+	if !strings.Contains(netBody, "Hostname: <code>wa-2.local</code>") {
+		t.Errorf("/network missing active hostname:\n%s", netBody)
+	}
+	if strings.Contains(netBody, "Other devices on this network") {
+		t.Errorf("/network showed peers card when empty:\n%s", netBody)
+	}
+
+	_, _, stBody := h.get(h.c, "/")
+	if !strings.Contains(stBody, "<dt>Hostname</dt><dd><code>wa-2.local</code></dd>") {
+		t.Errorf("/ missing active hostname:\n%s", stBody)
+	}
+	if strings.Contains(stBody, "Other devices on this network") {
+		t.Errorf("/ showed peers card when empty:\n%s", stBody)
+	}
+
+	// With discovered peers, both pages list clickable links and IPs.
+	nm.peers = []netmgr.Peer{
+		{Name: "wa", Host: "wa.local", IPs: []string{"192.168.1.10"}, Port: 80, URL: "http://wa.local/"},
+		{Name: "office", Host: "office.local", IPs: []string{"192.168.1.30"}, Port: 8080},
+	}
+
+	_, _, netBody = h.get(h.c, "/network")
+	for _, want := range []string{
+		"Other devices on this network",
+		`<a href="http://wa.local/">wa.local</a>`,
+		`<code>192.168.1.10</code>`,
+		`<a href="http://office.local:8080/">office.local</a>`,
+		`<code>192.168.1.30</code>`,
+	} {
+		if !strings.Contains(netBody, want) {
+			t.Errorf("/network missing %q:\n%s", want, netBody)
+		}
+	}
+
+	_, _, stBody = h.get(h.c, "/")
+	for _, want := range []string{
+		"Other devices on this network",
+		`<a href="http://wa.local/">wa.local</a>`,
+		`<code>192.168.1.10</code>`,
+		`<a href="http://office.local:8080/">office.local</a>`,
+	} {
+		if !strings.Contains(stBody, want) {
+			t.Errorf("/ missing %q:\n%s", want, stBody)
+		}
+	}
+}
+
+func TestPeerURLSanitizationAndHTMLEscaping(t *testing.T) {
+	h, nm := newNetHarness(t)
+	nm.peers = []netmgr.Peer{
+		{Name: `<script>alert(1)</script>`, Host: "evil.local", URL: "javascript:alert(1)"},
+	}
+	_, _, body := h.get(h.c, "/network")
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatalf("peer name not HTML-escaped:\n%s", body)
+	}
+	if strings.Contains(body, "javascript:") {
+		t.Fatalf("unsafe peer URL rendered:\n%s", body)
+	}
+	if !strings.Contains(body, "<code>evil.local</code>") {
+		t.Fatalf("fallback host code tag missing:\n%s", body)
+	}
+}
+
+func TestAPModeUsesActiveHostname(t *testing.T) {
+	h, nm := newNetHarness(t)
+	nm.apMode = true
+	nm.hostname = "wa-2.local"
+
+	_, _, body := h.get(h.c, "/network")
+	if !strings.Contains(body, "http://wa-2.local/") {
+		t.Fatalf("AP banner did not use active hostname:\n%s", body)
+	}
+	_, _, body = h.post(h.c, "/network/connect", url.Values{"ssid": {"home"}, "passphrase": {"longenough"}})
+	if !strings.Contains(body, "http://wa-2.local/") {
+		t.Fatalf("AP switch page did not use active hostname:\n%s", body)
 	}
 }

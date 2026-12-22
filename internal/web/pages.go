@@ -47,6 +47,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /transcription", s.auth(s.transcriptionPage))
 	m.HandleFunc("POST /transcription", s.auth(s.transcriptionSubmit))
 	m.HandleFunc("POST /transcription/chat", s.auth(s.chatSubmit))
+	m.HandleFunc("POST /transcription/recent/clear", s.auth(s.transcriptsClear))
 	m.HandleFunc("GET /network", s.auth(s.networkPage))
 	m.HandleFunc("POST /network/scan", s.auth(s.networkScan))
 	m.HandleFunc("POST /network/connect", s.auth(s.networkConnect))
@@ -232,6 +233,8 @@ type statusView struct {
 	Snap          status.Snapshot
 	Paired        bool
 	Addrs         []status.Addr
+	Hostname      string
+	Peers         []netmgr.Peer
 	Transcription string
 	Global        bool
 	Overrides     int
@@ -260,7 +263,7 @@ func (s *Server) statusPage(w http.ResponseWriter, r *http.Request) {
 		Paired:        s.opts.WA.Paired(),
 		Transcription: desc,
 		Global:        cfg.Transcription.Global,
-		Overrides:     len(s.chatRows(r.Context(), cfg.Transcription.Chats, false)),
+		Overrides:     len(s.chatRows(r.Context(), cfg.Transcription.Chats, cfg.Transcription.ChatDelivery, cfg.Transcription.Global, false)),
 		Uptime:        time.Since(snap.Started).Round(time.Second).String(),
 		HeapMB:        float64(ms.HeapAlloc) / (1 << 20),
 		SysMB:         float64(ms.Sys) / (1 << 20),
@@ -269,6 +272,11 @@ func (s *Server) statusPage(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.opts.Addrs != nil {
 		v.Addrs = s.opts.Addrs()
+	}
+	if s.opts.Network != nil {
+		nst := s.opts.Network.Status()
+		v.Hostname = nst.Hostname
+		v.Peers = preparePeers(nst.Peers)
 	}
 	s.render(w, r, "status", "Status", v)
 }
@@ -409,23 +417,76 @@ func (s *Server) restartPage(w http.ResponseWriter, r *http.Request, title, next
 
 // -- transcription ----------------------------------------------------------
 
+const maxRecentDefaultChats = 10
+
 type chatRow struct {
-	Chat string   // canonical JID
-	Keys []string // every config key of this chat
-	Name string
-	Who  string // "+39…", "group", …
-	On   bool
+	Chat     string   // canonical JID
+	Keys     []string // every config key of this chat
+	Name     string
+	Who      string // "+39…", "group", …
+	HasAuto  bool   // explicit auto-transcription override in Chats
+	On       bool   // effective auto-transcription state
+	Delivery string // per-chat delivery override ("chat", "self", "local"), or "" for default
+	LastSeen time.Time
+}
+
+type deliveryOption struct {
+	Value string
+	Label string
+}
+
+type transcriptRow struct {
+	Timestamp     time.Time
+	Chat          string
+	Sender        string
+	Delivery      string
+	DeliveryLabel string
+	OnDemand      bool
+	Text          string
 }
 
 type transcriptionView struct {
-	Cfg       config.Transcription
-	Eff       transcribe.Settings
-	Env       map[string]string
-	Providers []string
-	Defaults  []providerDefault
-	HasKey    bool
-	Keep      string
-	Chats     []chatRow
+	Cfg             config.Transcription
+	Eff             transcribe.Settings
+	Env             map[string]string
+	Providers       []string
+	Defaults        []providerDefault
+	HasKey          bool
+	Keep            string
+	Delivery        string
+	DeliveryShort   string
+	DeliveryOptions []deliveryOption
+	Chats           []chatRow
+	RecentChats     []chatRow
+	Transcripts     []transcriptRow
+}
+
+var globalDeliveryOptions = []deliveryOption{
+	{Value: config.DeliveryChat, Label: "Reply in original chat"},
+	{Value: config.DeliverySelf, Label: "Send privately to self-chat"},
+	{Value: config.DeliveryLocal, Label: "Web UI only (local)"},
+}
+
+func deliveryShortLabel(mode string) string {
+	switch config.NormalizeDelivery(mode) {
+	case config.DeliverySelf:
+		return "self-chat"
+	case config.DeliveryLocal:
+		return "web UI only"
+	default:
+		return "original chat"
+	}
+}
+
+func deliveryBadgeLabel(mode string) string {
+	switch config.NormalizeDelivery(mode) {
+	case config.DeliverySelf:
+		return "Self-chat"
+	case config.DeliveryLocal:
+		return "Local"
+	default:
+		return "Chat"
+	}
 }
 
 type providerDefault struct {
@@ -434,14 +495,21 @@ type providerDefault struct {
 
 func (s *Server) transcriptionPage(w http.ResponseWriter, r *http.Request) {
 	cfg := s.opts.Config.Get().Transcription
+	overridden := s.chatRows(r.Context(), cfg.Chats, cfg.ChatDelivery, cfg.Global, true)
+	delivery := config.NormalizeDelivery(cfg.Delivery)
 	v := transcriptionView{
-		Cfg:       cfg,
-		Eff:       transcribe.Resolve(cfg, s.opts.Getenv),
-		Env:       transcribe.EnvOverrides(s.opts.Getenv),
-		Providers: transcribe.Providers,
-		HasKey:    cfg.APIKey != "",
-		Keep:      strings.Join(cfg.KeepLanguages, ", "),
-		Chats:     s.chatRows(r.Context(), cfg.Chats, true),
+		Cfg:             cfg,
+		Eff:             transcribe.Resolve(cfg, s.opts.Getenv),
+		Env:             transcribe.EnvOverrides(s.opts.Getenv),
+		Providers:       transcribe.Providers,
+		HasKey:          cfg.APIKey != "",
+		Keep:            strings.Join(cfg.KeepLanguages, ", "),
+		Delivery:        delivery,
+		DeliveryShort:   deliveryShortLabel(delivery),
+		DeliveryOptions: globalDeliveryOptions,
+		Chats:           overridden,
+		RecentChats:     s.recentDefaultChatRows(r.Context(), overridden, cfg.Chats, cfg.ChatDelivery, cfg.Global),
+		Transcripts:     s.transcriptRows(),
 	}
 	for _, p := range transcribe.Providers {
 		_, model, tm := transcribe.Defaults(p)
@@ -453,11 +521,53 @@ func (s *Server) transcriptionPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "transcription", "Transcription", v)
 }
 
+func (s *Server) transcriptRows() []transcriptRow {
+	if s.opts.Transcripts == nil {
+		return nil
+	}
+	entries := s.opts.Transcripts.List(0)
+	if len(entries) == 0 {
+		return nil
+	}
+	rows := make([]transcriptRow, 0, len(entries))
+	for _, e := range entries {
+		d := config.NormalizeDelivery(e.Delivery)
+		rows = append(rows, transcriptRow{
+			Timestamp:     e.Timestamp,
+			Chat:          e.DisplayChat(),
+			Sender:        e.DisplaySender(),
+			Delivery:      d,
+			DeliveryLabel: deliveryBadgeLabel(d),
+			OnDemand:      e.OnDemand,
+			Text:          e.Text,
+		})
+	}
+	return rows
+}
+
+func (s *Server) transcriptsClear(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Transcripts == nil {
+		s.back(w, r, "/transcription#recent", true, "No transcriptions to clear.")
+		return
+	}
+	if err := s.opts.Transcripts.Clear(); err != nil {
+		s.opts.Log.Error("clearing recent transcriptions", "err", err)
+		s.back(w, r, "/transcription#recent", false, "Could not clear recent transcriptions.")
+		return
+	}
+	s.back(w, r, "/transcription#recent", true, "Recent transcriptions cleared.")
+}
+
 func (s *Server) transcriptionSubmit(w http.ResponseWriter, r *http.Request) {
 	f := func(name string) string { return strings.TrimSpace(r.PostFormValue(name)) }
 	provider := strings.ToLower(f("provider"))
 	if !slices.Contains(transcribe.Providers, provider) {
 		s.back(w, r, "/transcription", false, "Unknown provider.")
+		return
+	}
+	delivery := strings.ToLower(f("delivery"))
+	if delivery != "" && !config.ValidDelivery(delivery) {
+		s.back(w, r, "/transcription", false, "Unknown delivery mode.")
 		return
 	}
 	var keep, bad []string
@@ -499,6 +609,9 @@ func (s *Server) transcriptionSubmit(w http.ResponseWriter, r *http.Request) {
 	err := s.opts.Config.Update(func(c *config.Config) {
 		t := &c.Transcription
 		t.Global = r.PostFormValue("global") == "on"
+		if delivery != "" {
+			t.Delivery = delivery
+		}
 		t.Provider = provider
 		t.Model = f("model")
 		t.BaseURL = baseURL
@@ -518,7 +631,8 @@ func (s *Server) transcriptionSubmit(w http.ResponseWriter, r *http.Request) {
 		s.back(w, r, "/transcription", false, "Could not save the settings.")
 		return
 	}
-	s.opts.Log.Info("transcription settings changed from the web UI", "provider", provider)
+	s.opts.Log.Info("transcription settings changed from the web UI", "provider", provider,
+		"delivery", config.NormalizeDelivery(s.opts.Config.Get().Transcription.Delivery))
 	s.back(w, r, "/transcription", true, "Settings saved. They apply to the next voice note.")
 }
 
@@ -529,18 +643,72 @@ func (s *Server) chatSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	keys := r.PostForm["key"]
 	action := r.PostFormValue("action")
-	if len(keys) == 0 || (action != "on" && action != "off" && action != "remove") {
+	if len(keys) == 0 || (action != "on" && action != "off" && action != "remove" && action != "delivery") {
 		s.back(w, r, "/transcription", false, "Bad request.")
 		return
 	}
+	deliveryVal := ""
+	if action == "delivery" {
+		deliveryVal = strings.ToLower(strings.TrimSpace(r.PostFormValue("delivery")))
+		if deliveryVal == "default" {
+			deliveryVal = ""
+		}
+		if deliveryVal != "" && !config.ValidDelivery(deliveryVal) {
+			s.back(w, r, "/transcription#chats", false, "Unknown delivery mode.")
+			return
+		}
+	}
+	// Accept keys already in config or tracked in Chats, plus the canonical
+	// form of any tracked key (in case a tracked LID now resolves to a PN).
+	trackedAllowed := map[string]bool{}
+	if s.opts.Chats != nil && action != "remove" {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		for _, k := range keys {
+			if s.opts.Chats.HasKey(k) {
+				trackedAllowed[k] = true
+				if s.opts.WA != nil {
+					if jid, err := types.ParseJID(k); err == nil {
+						trackedAllowed[s.opts.WA.CanonicalChat(ctx, jid).String()] = true
+					}
+				}
+			}
+		}
+	}
 	err := s.opts.Config.Update(func(c *config.Config) {
 		for _, k := range keys {
-			if _, ok := c.Transcription.Chats[k]; !ok {
-				continue // only existing entries can be changed here
-			}
-			if action == "remove" {
-				delete(c.Transcription.Chats, k)
-			} else {
+			_, inChats := c.Transcription.Chats[k]
+			_, inDelivery := c.Transcription.ChatDelivery[k]
+			exists := inChats || inDelivery
+			switch action {
+			case "remove":
+				if inChats {
+					delete(c.Transcription.Chats, k)
+				}
+				if inDelivery {
+					delete(c.Transcription.ChatDelivery, k)
+				}
+			case "delivery":
+				if deliveryVal == "" {
+					if inDelivery {
+						delete(c.Transcription.ChatDelivery, k)
+					}
+					continue
+				}
+				if !exists && !trackedAllowed[k] {
+					continue
+				}
+				if c.Transcription.ChatDelivery == nil {
+					c.Transcription.ChatDelivery = map[string]string{}
+				}
+				c.Transcription.ChatDelivery[k] = deliveryVal
+			default: // "on" or "off"
+				if !exists && !trackedAllowed[k] {
+					continue // only existing overrides or known recent chats can be changed here
+				}
+				if c.Transcription.Chats == nil {
+					c.Transcription.Chats = map[string]bool{}
+				}
 				c.Transcription.Chats[k] = action == "on"
 			}
 		}
@@ -552,34 +720,63 @@ func (s *Server) chatSubmit(w http.ResponseWriter, r *http.Request) {
 	s.back(w, r, "/transcription#chats", true, "Chat setting updated.")
 }
 
-// chatRows groups the per-chat overrides by chat (a chat may be stored under
-// its phone-number and LID form). names: also look up display names.
-func (s *Server) chatRows(ctx context.Context, chats map[string]bool, names bool) []chatRow {
+// chatRows groups the per-chat overrides (auto-transcription and/or delivery)
+// by chat (a chat may be stored under its phone-number and LID form).
+// names: also look up display names.
+func (s *Server) chatRows(ctx context.Context, chats map[string]bool, chatDelivery map[string]string, globalOn, names bool) []chatRow {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	byChat := map[string]*chatRow{}
-	for key, on := range chats {
+	ensureRow := func(key string) (*chatRow, string) {
 		canonical := key
-		jid, err := types.ParseJID(key)
-		if err == nil {
-			canonical = s.opts.WA.CanonicalChat(ctx, jid).String()
+		if s.opts.WA != nil {
+			if jid, err := types.ParseJID(key); err == nil {
+				canonical = s.opts.WA.CanonicalChat(ctx, jid).String()
+			}
 		}
 		row, ok := byChat[canonical]
 		if !ok {
-			row = &chatRow{Chat: canonical, On: on, Who: describeJID(canonical)}
+			row = &chatRow{Chat: canonical, On: globalOn, Who: describeJID(canonical)}
 			byChat[canonical] = row
 		}
-		row.Keys = append(row.Keys, key)
-		if key == canonical {
+		if !slices.Contains(row.Keys, key) {
+			row.Keys = append(row.Keys, key)
+		}
+		return row, canonical
+	}
+	for key, on := range chats {
+		row, canonical := ensureRow(key)
+		if !row.HasAuto || key == canonical {
+			row.HasAuto = true
 			row.On = on
+		}
+	}
+	for key, mode := range chatDelivery {
+		if !config.ValidDelivery(mode) {
+			continue
+		}
+		row, canonical := ensureRow(key)
+		if row.Delivery == "" || key == canonical {
+			row.Delivery = mode
 		}
 	}
 	rows := make([]chatRow, 0, len(byChat))
 	for _, row := range byChat {
 		sort.Strings(row.Keys)
 		if names {
-			if jid, err := types.ParseJID(row.Chat); err == nil {
-				row.Name = s.opts.WA.ChatName(ctx, jid)
+			if s.opts.WA != nil {
+				if jid, err := types.ParseJID(row.Chat); err == nil {
+					row.Name = s.opts.WA.ChatName(ctx, jid)
+				}
+			}
+			if s.opts.Chats != nil {
+				lookup := append([]string{row.Chat}, row.Keys...)
+				if entry, ok := s.opts.Chats.Get(lookup...); ok {
+					row.LastSeen = entry.LastSeen
+					if row.Name == "" {
+						row.Name = entry.Name
+					}
+				}
 			}
 		}
 		rows = append(rows, *row)
@@ -588,6 +785,85 @@ func (s *Server) chatRows(ctx context.Context, chats map[string]bool, names bool
 		a, b := strings.ToLower(rows[i].Name+rows[i].Chat), strings.ToLower(rows[j].Name+rows[j].Chat)
 		return a < b
 	})
+	return rows
+}
+
+// recentDefaultChatRows returns up to maxRecentDefaultChats most recently seen
+// chats that do not currently have a manual override.
+func (s *Server) recentDefaultChatRows(ctx context.Context, overridden []chatRow, rawOverrides map[string]bool, rawDelivery map[string]string, globalOn bool) []chatRow {
+	if s.opts.Chats == nil {
+		return nil
+	}
+	overriddenKeys := make(map[string]bool, len(rawOverrides)+len(rawDelivery)+len(overridden)*2)
+	for k := range rawOverrides {
+		overriddenKeys[k] = true
+	}
+	for k := range rawDelivery {
+		overriddenKeys[k] = true
+	}
+	for _, row := range overridden {
+		overriddenKeys[row.Chat] = true
+		for _, k := range row.Keys {
+			overriddenKeys[k] = true
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	recent := s.opts.Chats.Recent(0)
+	seenCanon := make(map[string]bool, maxRecentDefaultChats)
+	rows := make([]chatRow, 0, min(len(recent), maxRecentDefaultChats))
+	for _, entry := range recent {
+		canonical := entry.Key
+		if s.opts.WA != nil {
+			if jid, err := types.ParseJID(entry.Key); err == nil {
+				canonical = s.opts.WA.CanonicalChat(ctx, jid).String()
+			}
+		}
+		if overriddenKeys[canonical] || overriddenKeys[entry.Key] {
+			continue
+		}
+		isOverridden := false
+		for _, k := range entry.AltKeys {
+			if overriddenKeys[k] {
+				isOverridden = true
+				break
+			}
+		}
+		if isOverridden || seenCanon[canonical] {
+			continue
+		}
+		seenCanon[canonical] = true
+
+		keys := entry.AllKeys()
+		if !slices.Contains(keys, canonical) {
+			keys = append(keys, canonical)
+		}
+		sort.Strings(keys)
+
+		name := ""
+		if s.opts.WA != nil {
+			if jid, err := types.ParseJID(canonical); err == nil {
+				name = s.opts.WA.ChatName(ctx, jid)
+			}
+		}
+		if name == "" {
+			name = entry.Name
+		}
+
+		rows = append(rows, chatRow{
+			Chat:     canonical,
+			Keys:     keys,
+			Name:     name,
+			Who:      describeJID(canonical),
+			On:       globalOn,
+			LastSeen: entry.LastSeen,
+		})
+		if len(rows) >= maxRecentDefaultChats {
+			break
+		}
+	}
 	return rows
 }
 
@@ -612,6 +888,8 @@ func describeJID(s string) string {
 type networkView struct {
 	Managed             bool
 	InAPMode            bool
+	Hostname            string
+	Peers               []netmgr.Peer
 	Interfaces          []netmgr.Interface
 	WiFi                []string // WiFi interface names: empty means no adapter
 	APUnavailableReason string
@@ -631,6 +909,8 @@ func (s *Server) networkPage(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case s.opts.Network != nil:
 		st := s.opts.Network.Status()
+		v.Hostname = st.Hostname
+		v.Peers = preparePeers(st.Peers)
 		v.Interfaces = st.Interfaces
 		v.APUnavailableReason = st.APUnavailableReason
 		v.InAPMode = s.opts.Network.InAPMode()
@@ -701,8 +981,12 @@ func (s *Server) networkConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opts.Log.Info("WiFi network saved from the web UI", "ssid", ssid, "in_ap_mode", wasAP)
 	if wasAP {
+		host := "wa.local"
+		if st := s.opts.Network.Status(); st.Hostname != "" {
+			host = st.Hostname
+		}
 		s.render(w, r, "restart", "Switching network",
-			"The device is switching network: reconnect your phone to "+ssid+" and open http://wa.local/")
+			"The device is switching network: reconnect your phone to "+ssid+" and open http://"+host+"/")
 		return
 	}
 	s.back(w, r, "/network", true, "Saved. The device will join "+ssid+" within a minute.")
@@ -749,6 +1033,37 @@ func validPublicURL(raw string) bool {
 		return false
 	}
 	return true
+}
+
+// preparePeers returns a template-safe copy of peers with validated http(s)
+// URLs so untrusted mDNS advertisements on the LAN cannot inject unsafe links.
+func preparePeers(peers []netmgr.Peer) []netmgr.Peer {
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]netmgr.Peer, 0, len(peers))
+	for _, p := range peers {
+		u := strings.TrimSpace(p.URL)
+		if u == "" && p.Host != "" {
+			if p.Port > 0 && p.Port != 80 {
+				u = fmt.Sprintf("http://%s:%d/", p.Host, p.Port)
+			} else {
+				u = "http://" + p.Host + "/"
+			}
+		}
+		if u != "" && !validPublicURL(u) {
+			u = ""
+		}
+		p.URL = u
+		if p.Name == "" {
+			p.Name = strings.TrimSuffix(p.Host, ".local")
+		}
+		if p.Host == "" && p.Name != "" {
+			p.Host = p.Name
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 func (s *Server) networkPolicy(w http.ResponseWriter, r *http.Request) {

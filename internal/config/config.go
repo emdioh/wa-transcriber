@@ -56,6 +56,17 @@ const (
 // APPolicies are the supported values of Config.APPolicy.
 var APPolicies = []string{APPolicyAuto, APPolicyAlways, APPolicyNever}
 
+// Transcription delivery modes, in menu order. Empty/unknown means chat.
+const (
+	DeliveryChat  = "chat"
+	DeliverySelf  = "self"
+	DeliveryLocal = "local"
+)
+
+// DeliveryModes are the supported values of Transcription.Delivery and
+// Transcription.ChatDelivery.
+var DeliveryModes = []string{DeliveryChat, DeliverySelf, DeliveryLocal}
+
 // Languages are the supported bot reply languages, in menu order.
 var Languages = []string{"en", "it"}
 
@@ -91,12 +102,32 @@ func NormalizeAPPolicy(policy string) string {
 	return APPolicyAuto
 }
 
+// ValidDelivery reports whether mode is a supported delivery mode.
+func ValidDelivery(mode string) bool {
+	return slices.Contains(DeliveryModes, mode)
+}
+
+// NormalizeDelivery returns mode when supported, DeliveryChat otherwise, so
+// an empty field (existing config.json files) means chat.
+func NormalizeDelivery(mode string) string {
+	if ValidDelivery(mode) {
+		return mode
+	}
+	return DeliveryChat
+}
+
 // Transcription settings.
 type Transcription struct {
 	// Global is the default for chats without an override.
 	Global bool `json:"global"`
 	// Chats maps a chat JID to its override.
 	Chats map[string]bool `json:"chats,omitempty"`
+	// Delivery controls where transcriptions are delivered by default: chat,
+	// self, or local. Empty means DeliveryChat.
+	Delivery string `json:"delivery,omitempty"`
+	// ChatDelivery maps a chat JID to its per-chat delivery mode override
+	// (chat, self, or local).
+	ChatDelivery map[string]string `json:"chat_delivery,omitempty"`
 
 	Provider string `json:"provider,omitempty"`
 	APIKey   string `json:"api_key,omitempty"`
@@ -119,6 +150,7 @@ type Web struct {
 
 func (c Config) clone() Config {
 	c.Transcription.Chats = maps.Clone(c.Transcription.Chats)
+	c.Transcription.ChatDelivery = maps.Clone(c.Transcription.ChatDelivery)
 	c.Transcription.KeepLanguages = slices.Clone(c.Transcription.KeepLanguages)
 	return c
 }
@@ -195,6 +227,54 @@ func (t Transcription) Override(keys ...string) (value, ok bool) {
 	return false, false
 }
 
+// DeliveryOverride returns the per-chat delivery override, if any.
+func (t Transcription) DeliveryOverride(keys ...string) (mode string, ok bool) {
+	for _, k := range keys {
+		if v, found := t.ChatDelivery[k]; found && ValidDelivery(v) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// EffectiveDelivery returns the delivery mode for a chat (DeliveryChat,
+// DeliverySelf, or DeliveryLocal). keys are the equivalent identifiers of the
+// chat (phone-number and LID form): the first one with an override wins.
+func (t Transcription) EffectiveDelivery(keys ...string) string {
+	if v, ok := t.DeliveryOverride(keys...); ok {
+		return v
+	}
+	return NormalizeDelivery(t.Delivery)
+}
+
+// OverriddenKeys returns every chat key that has either an auto-transcription
+// override or a delivery override.
+func (t Transcription) OverriddenKeys() map[string]bool {
+	if len(t.Chats) == 0 && len(t.ChatDelivery) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(t.Chats)+len(t.ChatDelivery))
+	for k := range t.Chats {
+		out[k] = true
+	}
+	for k := range t.ChatDelivery {
+		out[k] = true
+	}
+	return out
+}
+
+func validateDelivery(t Transcription) error {
+	if t.Delivery != "" && !ValidDelivery(t.Delivery) {
+		return fmt.Errorf("unknown transcription.delivery %q (chat, self or local)", t.Delivery)
+	}
+	for k, v := range t.ChatDelivery {
+		if !ValidDelivery(v) {
+			return fmt.Errorf("unknown transcription.chat_delivery[%q] %q (chat, self or local)", k, v)
+		}
+	}
+	return nil
+}
+
 // Store is the concurrency-safe handle on config.json.
 type Store struct {
 	path string
@@ -221,6 +301,9 @@ func Open(path string) (*Store, error) {
 	if s.cur.APPolicy != "" && NormalizeAPPolicy(s.cur.APPolicy) != s.cur.APPolicy {
 		return nil, fmt.Errorf("parse %s: unknown ap_policy %q (auto, always or never)", path, s.cur.APPolicy)
 	}
+	if err := validateDelivery(s.cur.Transcription); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
 	return s, nil
 }
 
@@ -237,6 +320,9 @@ func (s *Store) Update(fn func(*Config)) error {
 	defer s.mu.Unlock()
 	next := s.cur.clone()
 	fn(&next)
+	if err := validateDelivery(next.Transcription); err != nil {
+		return err
+	}
 	if err := writeAtomic(s.path, next); err != nil {
 		return err
 	}

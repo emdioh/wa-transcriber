@@ -29,6 +29,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/emdioh/wa-transcriber/internal/bot"
 	"github.com/emdioh/wa-transcriber/internal/config"
 	"github.com/emdioh/wa-transcriber/internal/logbuf"
 	"github.com/emdioh/wa-transcriber/internal/netmgr"
@@ -63,12 +64,14 @@ type WhatsApp interface {
 
 // Options wires the server to the rest of the program.
 type Options struct {
-	Config   *config.Store
-	Status   *status.Tracker
-	Logs     *logbuf.Buffer
-	LogLevel *slog.LevelVar
-	WA       WhatsApp
-	Getenv   func(string) string // nil: os.Getenv
+	Config      *config.Store
+	Status      *status.Tracker
+	Chats       *bot.ChatTracker
+	Transcripts *bot.TranscriptStore
+	Logs        *logbuf.Buffer
+	LogLevel    *slog.LevelVar
+	WA          WhatsApp
+	Getenv      func(string) string // nil: os.Getenv
 	// Unlink logs out of WhatsApp keeping the settings, then restarts.
 	Unlink func(ctx context.Context) error
 	// Reset erases everything and restarts (same as !reset).

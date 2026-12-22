@@ -30,6 +30,7 @@
   <div class="card">
     <h2>Device</h2>
     <dl>
+      {{with .Hostname}}<dt>Hostname</dt><dd><code>{{.}}</code></dd>{{end}}
       {{range .Addrs}}<dt>{{.Interface}}</dt><dd><code>{{.IP}}</code></dd>{{else}}<dt>Network</dt><dd>no address</dd>{{end}}
       <dt>Memory</dt><dd>{{printf "%.1f" .HeapMB}} MB heap, {{printf "%.1f" .SysMB}} MB from the OS</dd>
       <dt>Log level</dt><dd>{{.LogLevel}}</dd>
@@ -37,4 +38,17 @@
     </dl>
   </div>
 </section>
+{{if .Peers}}
+<section class="card">
+  <h2>Other devices on this network</h2>
+  <ul class="peers">
+    {{range .Peers}}
+    <li>
+      {{if .URL}}<a href="{{.URL}}">{{.Host}}</a>{{else}}<code>{{.Host}}</code>{{end}}
+      {{if .IPs}}<span class="muted"><code>{{join .IPs ", "}}</code></span>{{end}}
+    </li>
+    {{end}}
+  </ul>
+</section>
+{{end}}
 {{end}}

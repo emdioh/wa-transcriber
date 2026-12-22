@@ -1,13 +1,20 @@
 package wa
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+
+	"github.com/emdioh/wa-transcriber/internal/status"
 )
 
 // A channel created for one connect attempt must survive that attempt
@@ -93,4 +100,150 @@ func TestQRChanCacheDoesNotCacheErrors(t *testing.T) {
 	if n := atomic.LoadInt32(&calls); n != 2 {
 		t.Fatalf("maker called %d times, want 2", n)
 	}
+}
+
+func TestPairingQRReprintsURLsOnEveryRefresh(t *testing.T) {
+	var qrOut, consoleOut bytes.Buffer
+	var mu sync.Mutex
+	curURLs := []string{"http://wa.local/", "http://192.168.1.40/"}
+	var urlCalls int32
+
+	st := status.New(time.Now())
+	c := &Client{
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		opts: Options{
+			Status:     st,
+			QROut:      &qrOut,
+			ConsoleOut: &consoleOut,
+			DisplayURLs: func() []string {
+				atomic.AddInt32(&urlCalls, 1)
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]string(nil), curURLs...)
+			},
+		},
+	}
+
+	ch := make(chan whatsmeow.QRChannelItem, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.consumeQRChannel(context.Background(), ch, "")
+	}()
+
+	// First QR emission.
+	ch <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-code-1", Timeout: 60 * time.Second}
+
+	// Wait until first QR has been processed before changing URLs.
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&urlCalls) < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&urlCalls) < 1 {
+		t.Fatal("timed out waiting for first QR URLs lookup")
+	}
+
+	// Simulate IP and mDNS hostname change before QR refresh.
+	mu.Lock()
+	curURLs = []string{"http://wa-2.local/", "http://192.168.1.99/"}
+	mu.Unlock()
+
+	// Second QR refresh, then pairing success.
+	ch <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-code-2", Timeout: 20 * time.Second}
+	ch <- whatsmeow.QRChannelSuccess
+	close(ch)
+
+	if err := <-done; err != nil {
+		t.Fatalf("consumeQRChannel: %v", err)
+	}
+
+	if got := st.Snapshot().PairingCode; got != "qr:qr-code-2" {
+		t.Fatalf("status pairing code = %q, want %q", got, "qr:qr-code-2")
+	}
+	if n := atomic.LoadInt32(&urlCalls); n != 2 {
+		t.Fatalf("DisplayURLs called %d times, want 2", n)
+	}
+
+	// Both QROut and ConsoleOut must receive identical output containing both
+	// QR refreshes and both sets of URLs.
+	if qrOut.String() != consoleOut.String() {
+		t.Fatalf("QROut and ConsoleOut diverged:\nQROut=%d bytes, ConsoleOut=%d bytes", qrOut.Len(), consoleOut.Len())
+	}
+	out := qrOut.String()
+	for _, want := range []string{
+		"WA Transcriber Web UI:",
+		"  http://wa.local/",
+		"  http://192.168.1.40/",
+		"  http://wa-2.local/",
+		"  http://192.168.1.99/",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("pairing output missing %q:\n%s", want, out)
+		}
+	}
+	if count := strings.Count(out, "WA Transcriber Web UI:"); count != 2 {
+		t.Fatalf("expected URL banner reprinted twice (once per QR), got %d", count)
+	}
+}
+
+func TestPairingQRWithoutURLsOrWriters(t *testing.T) {
+	t.Run("no DisplayURLs prints QR without banner", func(t *testing.T) {
+		var buf bytes.Buffer
+		c := &Client{opts: Options{QROut: &buf}}
+		c.printPairingQR("qr-only")
+		if buf.Len() == 0 {
+			t.Fatal("expected QR output")
+		}
+		if strings.Contains(buf.String(), "WA Transcriber Web UI:") {
+			t.Fatalf("unexpected URL banner when DisplayURLs is nil:\n%s", buf.String())
+		}
+	})
+
+	t.Run("empty DisplayURLs prints QR without banner", func(t *testing.T) {
+		var buf bytes.Buffer
+		c := &Client{opts: Options{
+			ConsoleOut:  &buf,
+			DisplayURLs: func() []string { return []string{"", "  "} },
+		}}
+		c.printPairingQR("qr-console-only")
+		if buf.Len() == 0 {
+			t.Fatal("expected QR output on ConsoleOut")
+		}
+		if strings.Contains(buf.String(), "WA Transcriber Web UI:") {
+			t.Fatalf("unexpected URL banner when DisplayURLs returned blank:\n%s", buf.String())
+		}
+	})
+
+	t.Run("no writers skips DisplayURLs", func(t *testing.T) {
+		called := false
+		c := &Client{opts: Options{
+			DisplayURLs: func() []string { called = true; return []string{"http://wa.local/"} },
+		}}
+		c.printPairingQR("qr-ignored")
+		if called {
+			t.Fatal("DisplayURLs should not be called when both QROut and ConsoleOut are nil")
+		}
+	})
+
+	t.Run("codeOnScreen suppresses QR refresh", func(t *testing.T) {
+		var buf bytes.Buffer
+		c := &Client{
+			log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+			pairCodeSent: true,
+			opts: Options{
+				QROut:       &buf,
+				DisplayURLs: func() []string { return []string{"http://wa.local/"} },
+			},
+		}
+		ch := make(chan whatsmeow.QRChannelItem, 2)
+		ch <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "suppressed"}
+		ch <- whatsmeow.QRChannelTimeout
+		close(ch)
+		err := c.consumeQRChannel(context.Background(), ch, "")
+		if !errors.Is(err, errPairTimeout) {
+			t.Fatalf("err = %v, want errPairTimeout", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected no QR output when pairing code is on screen, got:\n%s", buf.String())
+		}
+	})
 }
