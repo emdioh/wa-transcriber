@@ -232,3 +232,21 @@ func TestConvertClaimCanonicalizesLIDSenderAlt(t *testing.T) {
 		t.Fatalf("Claim.VoiceID = %q, want VOICE1", m.Claim.VoiceID)
 	}
 }
+
+func TestConvertIgnoresSenderKeyDistributionEnvelope(t *testing.T) {
+	group := types.NewJID("120363435027523436", types.GroupServer)
+	evt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: group, Sender: friend, IsGroup: true},
+			ID:            "SAME_ID",
+		},
+		Message: &waE2E.Message{
+			SenderKeyDistributionMessage: &waE2E.SenderKeyDistributionMessage{
+				GroupID: proto.String(group.String()),
+			},
+		},
+	}
+	if m := convert(evt); m != nil {
+		t.Fatalf("convert(SKDM-only envelope) = %+v, want nil", m)
+	}
+}
