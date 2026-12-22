@@ -18,16 +18,19 @@ import (
 // something is mounted, a /dev with p1..p4, and a /sys/dev/block symlink that
 // names the root partition the way the running kernel does.
 type fakeMachine struct {
-	t         *testing.T
-	dir       string
-	devDir    string
-	sysDir    string
-	mounts    string
-	mountFail map[string]int // target -> how many mounts to refuse
-	calls     []mountSpec
-	runs      []string
-	runFunc   func(stdin, name string, args []string) error
-	ifUp      []string
+	t            *testing.T
+	dir          string
+	devDir       string
+	sysDir       string
+	mounts       string
+	mountFail    map[string]int // target -> how many mounts to refuse
+	calls        []mountSpec
+	runs         []string
+	runFunc      func(stdin, name string, args []string) error
+	ifUp         []string
+	regDBReloads int
+	regDBErr     error
+	sysfsWrites  []string
 }
 
 func newFakeMachine(t *testing.T) *fakeMachine {
@@ -105,6 +108,10 @@ func (m *fakeMachine) options() Options {
 		ReadFile: os.ReadFile,
 		MkdirAll: func(string, os.FileMode) error { return nil },
 		IfUp:     func(name string) error { m.ifUp = append(m.ifUp, name); return nil },
+		ReloadRegDB: func() error {
+			m.regDBReloads++
+			return m.regDBErr
+		},
 		Run: func(_ context.Context, stdin, name string, args ...string) error {
 			m.runs = append(m.runs, record(name, args, stdin))
 			if m.runFunc != nil {

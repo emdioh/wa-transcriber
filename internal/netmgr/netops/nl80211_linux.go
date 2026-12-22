@@ -143,3 +143,49 @@ func (o *linuxOps) resolveGenlFamily(fd int, name string) (uint16, error) {
 		}
 	}
 }
+
+// ReloadRegDB asks the kernel's cfg80211 subsystem (via NL80211_CMD_RELOAD_REGDB)
+// to re-read /lib/firmware/regulatory.db. Built-in cfg80211 (=y) probes before
+// the root filesystem is mounted on barebones images, so calling this once
+// userspace starts loads the real regulatory database.
+func ReloadRegDB() error {
+	o := &linuxOps{}
+	fd, err := openNetlinkSocket(unix.NETLINK_GENERIC)
+	if err != nil {
+		return fmt.Errorf("netops: reload regdb: %w", err)
+	}
+	defer unix.Close(fd)
+
+	familyID, err := o.resolveGenlFamily(fd, nl80211FamilyName)
+	if err != nil {
+		return fmt.Errorf("netops: reload regdb: resolve nl80211 family: %w", err)
+	}
+
+	seq := o.nextSeq()
+	req := encodeNL80211ReloadRegDB(familyID, seq)
+	if err := sendNetlink(fd, req); err != nil {
+		return fmt.Errorf("netops: reload regdb: send RELOAD_REGDB: %w", err)
+	}
+
+	buf := make([]byte, 8192)
+	for {
+		n, err := recvNetlink(fd, buf)
+		if err != nil {
+			return fmt.Errorf("netops: reload regdb: recv ack: %w", err)
+		}
+		msgs, err := parseNLMessages(buf[:n])
+		if err != nil {
+			return err
+		}
+		found, errno, err := parseNLAck(msgs, seq)
+		if err != nil {
+			return err
+		}
+		if found {
+			if errno != 0 {
+				return fmt.Errorf("netops: reload regdb: %w", unix.Errno(errno))
+			}
+			return nil
+		}
+	}
+}

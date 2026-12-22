@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/emdioh/wa-transcriber/internal/netmgr/netops"
 	"github.com/emdioh/wa-transcriber/internal/proc"
 )
 
@@ -98,11 +99,15 @@ type Options struct {
 	CreateDataPart func(disk string) error
 	// Run executes a helper (modprobe, mkfs.ext4, e2fsck) with optional stdin.
 	Run func(ctx context.Context, stdin, name string, args ...string) error
+	// ReloadRegDB asks cfg80211 to re-read /lib/firmware/regulatory.db now that
+	// the root filesystem is mounted (nil: netops.ReloadRegDB).
+	ReloadRegDB func() error
 
-	// Unexported hooks for unit tests to observe removal ordering without
+	// Unexported hooks for unit tests to observe removal/sysfs ordering without
 	// depending on filesystem permissions.
 	removeFile      func(string) error
 	removeAll       func(string) error
+	writeSysfs      func(path, value string) error
 	usbPollInterval time.Duration
 }
 
@@ -197,11 +202,17 @@ func (o Options) withDefaults() Options {
 	if o.Run == nil {
 		o.Run = runCmd
 	}
+	if o.ReloadRegDB == nil {
+		o.ReloadRegDB = netops.ReloadRegDB
+	}
 	if o.removeFile == nil {
 		o.removeFile = os.Remove
 	}
 	if o.removeAll == nil {
 		o.removeAll = os.RemoveAll
+	}
+	if o.writeSysfs == nil {
+		o.writeSysfs = writeSysfsFile
 	}
 	if o.WatFile == "" {
 		o.WatFile = "/boot/wat.txt"
@@ -254,6 +265,7 @@ func Setup(ctx context.Context, o Options) error {
 	o.setHostname()
 	o.loadModules(ctx)
 	o.registerHotplug()
+	o.reloadRegDB()
 	o.coldplugUSB(ctx)
 	// Before /data: the debug shell is how a board whose data partition is
 	// broken is still reachable.
