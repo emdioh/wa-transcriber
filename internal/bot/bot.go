@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,13 +48,22 @@ type Message struct {
 	// ChatAlt is the other addressing form (phone number <-> LID) of a direct
 	// chat, when known. Settings are written under both.
 	ChatAlt types.JID
-	Sender  types.JID
-	ID      string
-	FromMe  bool
-	IsGroup bool
-	IsEdit  bool
-	Time    time.Time
-	Text    string
+	// ChatName is an optional display-name hint from the message envelope
+	// (such as a direct contact's PushName) used when no contact-store name is known.
+	ChatName string
+	Sender   types.JID
+	// SenderName is an optional human display name for the sender (contact name
+	// or PushName).
+	SenderName string
+	// SenderJID is the canonical (phone-number when known) JID string of the
+	// sender, falling back to Sender when empty.
+	SenderJID string
+	ID        string
+	FromMe    bool
+	IsGroup   bool
+	IsEdit    bool
+	Time      time.Time
+	Text      string
 	// Voice is set for voice notes.
 	Voice *waE2E.AudioMessage
 	// Claim is set when this message is a coordination claim (an empty
@@ -106,6 +116,19 @@ type Messenger interface {
 	Delete(ctx context.Context, chat types.JID, id string) error
 	// IsSelfChat tells whether the owner is the only member of chat.
 	IsSelfChat(ctx context.Context, chat types.JID) bool
+}
+
+// ChatMeta is an optional interface that a Messenger implementation (such as
+// wa.Client) may satisfy to resolve canonical chat JIDs and human display names.
+type ChatMeta interface {
+	CanonicalChat(ctx context.Context, chat types.JID) types.JID
+	ChatName(ctx context.Context, chat types.JID) string
+}
+
+// SelfMessenger is an optional interface that a Messenger implementation (such
+// as wa.Client) may satisfy to send private messages to the owner's self-chat.
+type SelfMessenger interface {
+	SendSelf(ctx context.Context, text string) error
 }
 
 // NetIface is one network interface as !status shows it.
@@ -170,6 +193,8 @@ type Bot struct {
 	WA          Messenger
 	Config      *config.Store
 	Status      *status.Tracker
+	Chats       *ChatTracker
+	Transcripts *TranscriptStore
 	Transcriber Transcriber
 	// Reset unlinks WhatsApp, erases everything and restarts the process.
 	Reset func(ctx context.Context) error
@@ -188,10 +213,12 @@ type Bot struct {
 	Log     *slog.Logger
 
 	mu           sync.Mutex
-	pendingReset map[string]time.Time // chat -> deadline
+	pendingReset map[string]time.Time      // chat -> deadline
+	tchatsSnap   map[string]tchatsSnapshot // self-chat -> active numbered list
 	seen         map[string]struct{}
 	seenOrder    []string
 	warnedNoTr   bool
+	cmds         []command // test override; nil uses defaultCommands
 }
 
 const maxSeen = 1000
@@ -240,8 +267,18 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 		b.Status.MessageSeen(m.Time)
 	}
 	isCoord := m.Claim != nil || m.TranscriptionOf != ""
-	isCmd := m.FromMe && strings.HasPrefix(strings.TrimSpace(m.Text), "!")
-	if !isCoord && m.Voice == nil && !isCmd {
+	trimmed := strings.TrimSpace(m.Text)
+	isCmd := m.FromMe && strings.HasPrefix(trimmed, "!")
+	bareNum, isBareNum := 0, false
+	if m.FromMe && !isCmd && trimmed != "" {
+		if n, ok := parseChatIndex(trimmed); ok && b.hasActiveTChats(m.Chat) {
+			bareNum, isBareNum = n, true
+		}
+	}
+	if !isCoord && !m.IsEdit && !isCmd && !isBareNum {
+		b.recordChat(ctx, m)
+	}
+	if !isCoord && m.Voice == nil && !isCmd && !isBareNum {
 		return
 	}
 	if m.IsEdit || !b.recent(m.Time) {
@@ -296,7 +333,70 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 		b.onVoice(ctx, m)
 	case isCmd:
 		b.onCommand(ctx, m)
+	case isBareNum:
+		b.onTChatsNumber(ctx, m, bareNum)
 	}
+}
+
+func (b *Bot) recordChat(ctx context.Context, m *Message) {
+	if b.Chats == nil || m.Chat.IsEmpty() {
+		return
+	}
+	primary := m.Chat.ToNonAD()
+	alt := m.ChatAlt.ToNonAD()
+	canonical := primary
+
+	meta, _ := b.WA.(ChatMeta)
+	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if canonical.Server == types.HiddenUserServer {
+		if !alt.IsEmpty() && alt.Server == types.DefaultUserServer {
+			canonical = alt
+		} else if meta != nil {
+			if c := meta.CanonicalChat(resolveCtx, canonical); !c.IsEmpty() {
+				canonical = c.ToNonAD()
+			}
+		}
+	}
+
+	var altKeys []string
+	for _, j := range []types.JID{primary, alt} {
+		if j.IsEmpty() {
+			continue
+		}
+		s := j.String()
+		if s != canonical.String() && !slices.Contains(altKeys, s) {
+			altKeys = append(altKeys, s)
+		}
+	}
+
+	name := ""
+	if meta != nil {
+		name = strings.TrimSpace(meta.ChatName(resolveCtx, canonical))
+		if name == "" && !alt.IsEmpty() && alt != canonical {
+			name = strings.TrimSpace(meta.ChatName(resolveCtx, alt))
+		}
+		if name == "" && primary != canonical {
+			name = strings.TrimSpace(meta.ChatName(resolveCtx, primary))
+		}
+	}
+	if name == "" {
+		name = strings.TrimSpace(m.ChatName)
+	}
+
+	at := m.Time
+	if at.IsZero() {
+		at = b.now()
+	}
+	b.Chats.Record(ChatEntry{
+		Key:      canonical.String(),
+		JID:      primary.String(),
+		AltKeys:  altKeys,
+		Name:     name,
+		IsGroup:  m.IsGroup || canonical.Server == types.GroupServer,
+		LastSeen: at,
+	})
 }
 
 func (b *Bot) reply(ctx context.Context, m *Message, text string) {
@@ -307,12 +407,63 @@ func (b *Bot) reply(ctx context.Context, m *Message, text string) {
 
 // -- voice notes ------------------------------------------------------------
 
+type transcriptionMeta struct {
+	Chat       types.JID
+	ChatAlt    types.JID
+	ChatKeys   []string
+	ChatName   string
+	IsGroup    bool
+	Sender     types.JID
+	SenderJID  string
+	SenderName string
+	FromMe     bool
+	Delivery   string
+	OnDemand   bool
+}
+
+func (b *Bot) voiceMeta(m *Message, delivery string, onDemand bool) transcriptionMeta {
+	return transcriptionMeta{
+		Chat:       m.Chat,
+		ChatAlt:    m.ChatAlt,
+		ChatKeys:   m.chatKeys(),
+		ChatName:   m.ChatName,
+		IsGroup:    m.IsGroup || m.Chat.Server == types.GroupServer,
+		Sender:     m.Sender,
+		SenderJID:  m.SenderJID,
+		SenderName: m.SenderName,
+		FromMe:     m.FromMe,
+		Delivery:   config.NormalizeDelivery(delivery),
+		OnDemand:   onDemand,
+	}
+}
+
+func (b *Bot) quotedVoiceMeta(m *Message, delivery string) transcriptionMeta {
+	var sender types.JID
+	if m.Quoted != nil {
+		sender = m.Quoted.Sender
+	}
+	fromMe := !sender.IsEmpty() && !m.Sender.IsEmpty() && sender.ToNonAD() == m.Sender.ToNonAD()
+	return transcriptionMeta{
+		Chat:     m.Chat,
+		ChatAlt:  m.ChatAlt,
+		ChatKeys: m.chatKeys(),
+		ChatName: m.ChatName,
+		IsGroup:  m.IsGroup || m.Chat.Server == types.GroupServer,
+		Sender:   sender,
+		FromMe:   fromMe,
+		Delivery: config.NormalizeDelivery(delivery),
+		OnDemand: true,
+	}
+}
+
 func (b *Bot) onVoice(ctx context.Context, m *Message) {
 	tr := b.Config.Get().Transcription
 	if !tr.Effective(m.chatKeys()...) {
 		b.log().Debug("voice note: auto-transcription off", "chat", m.Chat)
 		return
 	}
+	delivery := tr.EffectiveDelivery(m.chatKeys()...)
+	meta := b.voiceMeta(m, delivery, false)
 	v := Voice{
 		Chat:    m.Chat,
 		Quote:   m.AsQuote(),
@@ -320,46 +471,49 @@ func (b *Bot) onVoice(ctx context.Context, m *Message) {
 		FromMe:  m.FromMe,
 		Seconds: int(m.Voice.GetSeconds()),
 	}
-	if b.Coord != nil {
+	// Multi-transcriber coordination only applies to public replies in the
+	// shared chat; private/local deliveries never post there.
+	if b.Coord != nil && delivery == config.DeliveryChat {
 		var lease Lease
 		lease = b.Coord.Acquire(ctx, v)
 		if lease == nil {
 			// Another instance claims this note (or already posted it).
 			return
 		}
-		b.transcribeLeased(ctx, m.Chat, v, lease)
+		b.transcribeLeased(ctx, meta, v, lease)
 		return
 	}
-	b.transcribe(ctx, m.Chat, v, nil)
+	b.transcribe(ctx, meta, v, nil)
 }
 
-// transcribeLeased transcribes and posts only if the lease survived.
-func (b *Bot) transcribeLeased(ctx context.Context, chat types.JID, v Voice, lease Lease) {
+// transcribeLeased transcribes and delivers only if the lease survived.
+func (b *Bot) transcribeLeased(ctx context.Context, meta transcriptionMeta, v Voice, lease Lease) {
 	text, err := b.transcribeText(ctx, v)
 	if err != nil {
-		b.logTranscribeError(chat, v.Quote.ID, err)
+		b.logTranscribeError(meta.Chat, v.Quote.ID, err)
 		return
 	}
 	if !lease.StillMine() {
-		b.log().Info("coord: result dropped, a peer won", "chat", chat, "msg", v.Quote.ID)
+		b.log().Info("coord: result dropped, a peer won", "chat", meta.Chat, "msg", v.Quote.ID)
 		return
 	}
-	b.postTranscription(ctx, chat, v, text)
+	b.postTranscription(ctx, meta, v, text)
 }
 
-// transcribe runs the transcriber and posts the result quoting the voice
-// note. When cmd is not nil (the !t command), problems are reported to it.
-func (b *Bot) transcribe(ctx context.Context, chat types.JID, v Voice, cmd *Message) {
+// transcribe runs the transcriber and delivers the result according to the
+// chat's effective delivery mode. When cmd is not nil (the !t command),
+// transcription problems are reported to it.
+func (b *Bot) transcribe(ctx context.Context, meta transcriptionMeta, v Voice, cmd *Message) {
 	text, err := b.transcribeText(ctx, v)
 	if err == nil {
-		b.postTranscription(ctx, chat, v, text)
+		b.postTranscription(ctx, meta, v, text)
 		return
 	}
 	if cmd != nil {
 		b.reportTranscribeError(ctx, cmd, err)
 		return
 	}
-	b.logTranscribeError(chat, v.Quote.ID, err)
+	b.logTranscribeError(meta.Chat, v.Quote.ID, err)
 }
 
 func (b *Bot) logTranscribeError(chat types.JID, msgID string, err error) {
@@ -409,49 +563,165 @@ func (b *Bot) reportTranscribeError(ctx context.Context, cmd *Message, err error
 	b.reply(ctx, cmd, b.t(msgTranscriptionFailed))
 }
 
-// postTranscription posts the text quoting the voice note.
-func (b *Bot) postTranscription(ctx context.Context, chat types.JID, v Voice, text string) {
-	if err := b.WA.ReplyTagged(ctx, chat, v.Quote, TranscriptionPrefix+text); err != nil {
-		b.log().Error("posting transcription failed", "chat", chat, "err", err)
-		return
+// postTranscription records the transcription and delivers it according to
+// meta.Delivery (original chat, private self-chat, or web UI local only).
+func (b *Bot) postTranscription(ctx context.Context, meta transcriptionMeta, v Voice, text string) {
+	delivery := config.NormalizeDelivery(meta.Delivery)
+	chatKey, chatName, senderJID, senderName := b.resolveTranscriptContext(ctx, meta)
+	now := b.now()
+
+	if b.Transcripts != nil {
+		b.Transcripts.Add(TranscriptEntry{
+			Timestamp:  now,
+			ChatKey:    chatKey,
+			ChatName:   chatName,
+			SenderName: senderName,
+			SenderJID:  senderJID,
+			Text:       text,
+			Delivery:   delivery,
+			OnDemand:   meta.OnDemand,
+		})
 	}
-	if b.Status != nil {
-		b.Status.Transcribed(b.now())
+
+	switch delivery {
+	case config.DeliveryLocal:
+		b.log().Debug("transcription stored locally", "chat", meta.Chat)
+		if b.Status != nil {
+			b.Status.Transcribed(now)
+		}
+	case config.DeliverySelf:
+		if b.WA.IsSelfChat(ctx, meta.Chat) {
+			if err := b.WA.ReplyTagged(ctx, meta.Chat, v.Quote, TranscriptionPrefix+text); err != nil {
+				b.log().Error("posting transcription failed", "chat", meta.Chat, "err", err)
+				return
+			}
+			if b.Status != nil {
+				b.Status.Transcribed(now)
+			}
+			return
+		}
+		sm, ok := b.WA.(SelfMessenger)
+		if !ok {
+			b.log().Error("self-chat delivery unavailable: messenger does not support SendSelf", "chat", meta.Chat)
+			return
+		}
+		formatted := b.formatSelfDelivery(meta, chatKey, chatName, senderJID, senderName, text)
+		if err := sm.SendSelf(ctx, formatted); err != nil {
+			b.log().Error("sending transcription to self-chat failed", "chat", meta.Chat, "err", err)
+			return
+		}
+		if b.Status != nil {
+			b.Status.Transcribed(now)
+		}
+	default:
+		if err := b.WA.ReplyTagged(ctx, meta.Chat, v.Quote, TranscriptionPrefix+text); err != nil {
+			b.log().Error("posting transcription failed", "chat", meta.Chat, "err", err)
+			return
+		}
+		if b.Status != nil {
+			b.Status.Transcribed(now)
+		}
 	}
+}
+
+func (b *Bot) resolveTranscriptContext(ctx context.Context, meta transcriptionMeta) (chatKey, chatName, senderJID, senderName string) {
+	cm, _ := b.WA.(ChatMeta)
+	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if b.Chats != nil {
+		if entry, ok := b.Chats.Get(meta.ChatKeys...); ok {
+			chatKey = entry.Key
+			chatName = entry.Name
+		}
+	}
+
+	primary := meta.Chat.ToNonAD()
+	alt := meta.ChatAlt.ToNonAD()
+	if chatKey == "" && !primary.IsEmpty() {
+		canon := primary
+		if canon.Server == types.HiddenUserServer {
+			if !alt.IsEmpty() && alt.Server == types.DefaultUserServer {
+				canon = alt
+			} else if cm != nil {
+				if c := cm.CanonicalChat(resolveCtx, canon); !c.IsEmpty() {
+					canon = c.ToNonAD()
+				}
+			}
+		}
+		chatKey = canon.String()
+	}
+
+	if chatName == "" && cm != nil {
+		if jid, err := types.ParseJID(chatKey); err == nil && !jid.IsEmpty() {
+			chatName = strings.TrimSpace(cm.ChatName(resolveCtx, jid))
+		}
+		if chatName == "" && !alt.IsEmpty() {
+			chatName = strings.TrimSpace(cm.ChatName(resolveCtx, alt))
+		}
+		if chatName == "" && !primary.IsEmpty() {
+			chatName = strings.TrimSpace(cm.ChatName(resolveCtx, primary))
+		}
+	}
+	if chatName == "" {
+		chatName = strings.TrimSpace(meta.ChatName)
+	}
+
+	senderJID = strings.TrimSpace(meta.SenderJID)
+	if senderJID == "" && !meta.Sender.IsEmpty() {
+		sj := meta.Sender.ToNonAD()
+		if sj.Server == types.HiddenUserServer && cm != nil {
+			if c := cm.CanonicalChat(resolveCtx, sj); !c.IsEmpty() {
+				sj = c.ToNonAD()
+			}
+		}
+		senderJID = sj.String()
+	}
+
+	senderName = strings.TrimSpace(meta.SenderName)
+	if senderName == "" && cm != nil {
+		if sj, err := types.ParseJID(senderJID); err == nil && !sj.IsEmpty() {
+			senderName = strings.TrimSpace(cm.ChatName(resolveCtx, sj))
+		}
+		if senderName == "" && !meta.Sender.IsEmpty() {
+			senderName = strings.TrimSpace(cm.ChatName(resolveCtx, meta.Sender.ToNonAD()))
+		}
+	}
+	if senderName == "" && b.Chats != nil {
+		var lookup []string
+		if senderJID != "" {
+			lookup = append(lookup, senderJID)
+		}
+		if !meta.Sender.IsEmpty() {
+			lookup = append(lookup, meta.Sender.ToNonAD().String())
+		}
+		if len(lookup) > 0 {
+			senderName = strings.TrimSpace(b.Chats.NameFor(lookup...))
+		}
+	}
+	if senderName == "" && !meta.IsGroup && !meta.FromMe && chatName != "" {
+		senderName = chatName
+	}
+
+	return chatKey, chatName, senderJID, senderName
+}
+
+func (b *Bot) formatSelfDelivery(meta transcriptionMeta, chatKey, chatName, senderJID, senderName, text string) string {
+	chatDisplay := strings.TrimSpace(chatName)
+	if chatDisplay == "" {
+		chatDisplay = formatJIDDisplay(chatKey)
+	}
+	senderDisplay := strings.TrimSpace(senderName)
+	if senderDisplay == "" && meta.IsGroup && senderJID != "" {
+		senderDisplay = formatJIDDisplay(senderJID)
+	}
+	if senderDisplay != "" && senderDisplay != chatDisplay {
+		return b.t(msgDeliverySelfFromIn, senderDisplay, chatDisplay, text)
+	}
+	return b.t(msgDeliverySelfFrom, chatDisplay, text)
 }
 
 // -- commands ---------------------------------------------------------------
-
-func (b *Bot) onCommand(ctx context.Context, m *Message) {
-	fields := strings.Fields(strings.TrimSpace(m.Text))
-	name := strings.ToLower(fields[0])
-	args := fields[1:]
-	switch name {
-	case "!t":
-		b.cmdT(ctx, m)
-	case "!transcription":
-		b.cmdTranscription(ctx, m, lower(args))
-	case "!probe":
-		if b.Experiments != nil {
-			b.cmdProbe(ctx, m)
-		}
-	case "!status", "!reset", "!password", "!help":
-		if !b.WA.IsSelfChat(ctx, m.Chat) {
-			b.log().Info("admin command ignored outside the self chat", "cmd", name, "chat", m.Chat)
-			return
-		}
-		switch name {
-		case "!status":
-			b.reply(ctx, m, b.statusText())
-		case "!reset":
-			b.cmdReset(ctx, m, lower(args))
-		case "!password":
-			b.cmdPassword(ctx, m, args)
-		case "!help":
-			b.reply(ctx, m, b.helpText())
-		}
-	}
-}
 
 func lower(args []string) []string {
 	out := make([]string, len(args))
@@ -461,17 +731,17 @@ func lower(args []string) []string {
 	return out
 }
 
-func (b *Bot) cmdT(ctx context.Context, m *Message) {
-	if m.Quoted == nil || m.Quoted.Voice == nil {
-		b.reply(ctx, m, b.t(msgReplyToVoice))
+func (b *Bot) cmdTranscription(ctx context.Context, m *Message, rawArgs []string) {
+	args := lower(rawArgs)
+	if len(args) == 0 && m.Quoted != nil && m.Quoted.Voice != nil {
+		b.recordChat(ctx, m)
+		delivery := b.Config.Get().Transcription.EffectiveDelivery(m.chatKeys()...)
+		b.transcribe(ctx, b.quotedVoiceMeta(m, delivery), Voice{Chat: m.Chat, Quote: m.Quoted.Quote, Audio: m.Quoted.Voice}, m)
 		return
 	}
-	b.transcribe(ctx, m.Chat, Voice{Chat: m.Chat, Quote: m.Quoted.Quote, Audio: m.Quoted.Voice}, m)
-}
-
-func (b *Bot) cmdTranscription(ctx context.Context, m *Message, args []string) {
 	switch {
 	case len(args) == 0:
+		b.recordChat(ctx, m)
 		tr := b.Config.Get().Transcription
 		chat := b.t(msgNotSet)
 		if v, ok := tr.Override(m.chatKeys()...); ok {
@@ -481,6 +751,7 @@ func (b *Bot) cmdTranscription(ctx context.Context, m *Message, args []string) {
 			b.onoff(tr.Global), chat, b.onoff(tr.Effective(m.chatKeys()...)),
 			b.t(msgTranscriptionUsage)))
 	case len(args) == 1 && (args[0] == "on" || args[0] == "off"):
+		b.recordChat(ctx, m)
 		on := args[0] == "on"
 		err := b.Config.Update(func(c *config.Config) {
 			if c.Transcription.Chats == nil {
@@ -517,7 +788,8 @@ func (b *Bot) replySaved(ctx context.Context, m *Message, err error, ok string) 
 	b.reply(ctx, m, ok)
 }
 
-func (b *Bot) cmdReset(ctx context.Context, m *Message, args []string) {
+func (b *Bot) cmdReset(ctx context.Context, m *Message, rawArgs []string) {
+	args := lower(rawArgs)
 	key := m.Chat.String()
 	now := b.now()
 	if len(args) == 0 {

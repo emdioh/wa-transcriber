@@ -11,7 +11,7 @@ import (
 type msgKey int
 
 const (
-	msgReplyToVoice msgKey = iota
+	msgAmbiguousCommand msgKey = iota
 	msgTranscriptionUsage
 	msgHelpAdmin
 	msgTranscriptionState
@@ -56,6 +56,21 @@ const (
 	msgStatusNoAddress
 	msgNever
 	msgAgo
+	msgTChatsHeader
+	msgTChatsEmpty
+	msgTChatsDefaultState
+	msgTChatsPrompt
+	msgTChatsUsage
+	msgTChatsNoList
+	msgTChatsOutOfRange
+	msgTChatsUpdated
+	msgTChatsSelf
+	msgStatusDelivery
+	msgDeliveryChat
+	msgDeliverySelf
+	msgDeliveryLocal
+	msgDeliverySelfFrom
+	msgDeliverySelfFromIn
 	msgKeyCount
 )
 
@@ -63,16 +78,19 @@ const (
 // arguments at the call site; missing entries fall back to English.
 var messages = map[string]map[msgKey]string{
 	"en": {
-		msgReplyToVoice: "ℹ️ Reply to a voice note with !t to transcribe it.",
-		msgTranscriptionUsage: "ℹ️ Commands:\n" +
+		msgAmbiguousCommand: "⚠️ Ambiguous command %s. Did you mean: %s?",
+		msgTranscriptionUsage: "ℹ️ Commands (!t, !transcribe, !transcription):\n" +
 			"• !t (reply to a voice note): transcribe it\n" +
-			"• !transcription: show the state\n" +
-			"• !transcription on|off: auto-transcription in this chat\n" +
-			"• !transcription global on|off: default for all chats",
+			"• !t: show the state\n" +
+			"• !t on|off: auto-transcription in this chat\n" +
+			"• !t global on|off: default for all chats",
 		msgHelpAdmin: "Only in this chat:\n" +
+			"• !tchats: list recent chats and toggle auto-transcription\n" +
 			"• !status: device status\n" +
 			"• !password [new]: set the web UI password (random if omitted)\n" +
-			"• !reset: unlink WhatsApp and erase everything",
+			"• !reset: unlink WhatsApp and erase everything\n" +
+			"• !help: show this help\n" +
+			"Any unambiguous prefix works (e.g. !s for !status).",
 		msgTranscriptionState: "ℹ️ Auto-transcription\n• Global: %s\n• This chat: %s\n• Effective: %s\n\n%s",
 		msgAutoOnChat:         "✅ Auto-transcription on in this chat.",
 		msgAutoOffChat:        "✅ Auto-transcription off in this chat.",
@@ -117,18 +135,36 @@ var messages = map[string]map[msgKey]string{
 		msgStatusNoAddress:            "no network address",
 		msgNever:                      "never",
 		msgAgo:                        "%s (%s ago)",
+		msgTChatsHeader:               "ℹ️ Recent chats:\n%s\n\n%s",
+		msgTChatsEmpty:                "ℹ️ No recent chats seen yet.",
+		msgTChatsDefaultState:         "default (%s)",
+		msgTChatsPrompt:               "Reply with a number (1–%d) or !tchats <n> [on|off|default] to change.",
+		msgTChatsUsage:                "ℹ️ Usage: !tchats, then reply with a number or !tchats <n> [on|off|default]",
+		msgTChatsNoList:               "ℹ️ Send !tchats first to list recent chats.",
+		msgTChatsOutOfRange:           "⚠️ Choose a number between 1 and %d.",
+		msgTChatsUpdated:              "✅ %s: %s",
+		msgTChatsSelf:                 "This chat",
+		msgStatusDelivery:             "• Delivery: %s\n",
+		msgDeliveryChat:               "original chat",
+		msgDeliverySelf:               "self-chat",
+		msgDeliveryLocal:              "web UI only",
+		msgDeliverySelfFrom:           "🎤 From %s:\n%s",
+		msgDeliverySelfFromIn:         "🎤 From %s in %s:\n%s",
 	},
 	"it": {
-		msgReplyToVoice: "ℹ️ Rispondi a un vocale con !t per trascriverlo.",
-		msgTranscriptionUsage: "ℹ️ Comandi:\n" +
+		msgAmbiguousCommand: "⚠️ Comando ambiguo %s. Intendevi: %s?",
+		msgTranscriptionUsage: "ℹ️ Comandi (!t, !transcribe, !transcription):\n" +
 			"• !t (rispondi a un vocale): trascrivilo\n" +
-			"• !transcription: mostra lo stato\n" +
-			"• !transcription on|off: trascrizione automatica in questa chat\n" +
-			"• !transcription global on|off: impostazione predefinita per tutte le chat",
+			"• !t: mostra lo stato\n" +
+			"• !t on|off: trascrizione automatica in questa chat\n" +
+			"• !t global on|off: impostazione predefinita per tutte le chat",
 		msgHelpAdmin: "Solo in questa chat:\n" +
+			"• !tchats: elenca le chat recenti e attiva/disattiva la trascrizione\n" +
 			"• !status: stato del dispositivo\n" +
 			"• !password [nuova]: imposta la password della web UI (casuale se omessa)\n" +
-			"• !reset: scollega WhatsApp e cancella tutto",
+			"• !reset: scollega WhatsApp e cancella tutto\n" +
+			"• !help: mostra questo aiuto\n" +
+			"Qualsiasi prefisso non ambiguo funziona (es. !s per !status).",
 		msgTranscriptionState: "ℹ️ Trascrizione automatica\n• Globale: %s\n• Questa chat: %s\n• In vigore: %s\n\n%s",
 		msgAutoOnChat:         "✅ Trascrizione automatica attivata in questa chat.",
 		msgAutoOffChat:        "✅ Trascrizione automatica disattivata in questa chat.",
@@ -173,6 +209,21 @@ var messages = map[string]map[msgKey]string{
 		msgStatusNoAddress:            "nessun indirizzo di rete",
 		msgNever:                      "mai",
 		msgAgo:                        "%s (%s fa)",
+		msgTChatsHeader:               "ℹ️ Chat recenti:\n%s\n\n%s",
+		msgTChatsEmpty:                "ℹ️ Nessuna chat recente vista finora.",
+		msgTChatsDefaultState:         "predefinita (%s)",
+		msgTChatsPrompt:               "Rispondi con un numero (1–%d) o !tchats <n> [on|off|default] per cambiare.",
+		msgTChatsUsage:                "ℹ️ Uso: !tchats, poi rispondi con un numero o !tchats <n> [on|off|default]",
+		msgTChatsNoList:               "ℹ️ Invia prima !tchats per elencare le chat recenti.",
+		msgTChatsOutOfRange:           "⚠️ Scegli un numero tra 1 e %d.",
+		msgTChatsUpdated:              "✅ %s: %s",
+		msgTChatsSelf:                 "Questa chat",
+		msgStatusDelivery:             "• Consegna: %s\n",
+		msgDeliveryChat:               "chat originale",
+		msgDeliverySelf:               "chat personale",
+		msgDeliveryLocal:              "solo web UI",
+		msgDeliverySelfFrom:           "🎤 Da %s:\n%s",
+		msgDeliverySelfFromIn:         "🎤 Da %s in %s:\n%s",
 	},
 }
 
@@ -207,4 +258,16 @@ func (b *Bot) onoff(v bool) string {
 		return b.t(msgOn)
 	}
 	return b.t(msgOff)
+}
+
+// deliveryLabel renders a delivery mode for the configured language.
+func (b *Bot) deliveryLabel(mode string) string {
+	switch config.NormalizeDelivery(mode) {
+	case config.DeliverySelf:
+		return b.t(msgDeliverySelf)
+	case config.DeliveryLocal:
+		return b.t(msgDeliveryLocal)
+	default:
+		return b.t(msgDeliveryChat)
+	}
 }

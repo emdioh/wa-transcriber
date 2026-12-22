@@ -25,6 +25,10 @@ func setHostname(string) error { return errors.New("boot: setHostname is only im
 
 func openTTY(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) }
 
+func openWriteTTY(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+}
+
 func rebootSystem() error { return errors.New("boot: reboot is only implemented on Linux") }
 
 const (

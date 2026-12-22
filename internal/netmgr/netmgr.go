@@ -40,10 +40,21 @@ type Interface struct {
 	APClients int
 }
 
+// Peer is another wa-transcriber instance discovered on the LAN via mDNS/DNS-SD.
+type Peer struct {
+	Name string
+	Host string
+	IPs  []string
+	Port int
+	URL  string
+}
+
 // Status is the network manager's view of the device.
 type Status struct {
 	Interfaces          []Interface
 	APUnavailableReason string
+	Hostname            string
+	Peers               []Peer
 }
 
 // APPolicy controls when the setup access point is used (managed mode only).

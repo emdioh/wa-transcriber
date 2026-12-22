@@ -36,7 +36,7 @@ func TestLanguageFallsBackToEnglish(t *testing.T) {
 		if err := e.bot.Config.Update(func(c *config.Config) { c.Language = lang }); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := e.bot.t(msgReplyToVoice), messages["en"][msgReplyToVoice]; got != want {
+		if got, want := e.bot.t(msgTranscriptionUsage), messages["en"][msgTranscriptionUsage]; got != want {
 			t.Errorf("language %q: %q, want %q", lang, got, want)
 		}
 	}
@@ -54,16 +54,22 @@ func TestItalianReplies(t *testing.T) {
 	}
 
 	e.send(e.msg(friend, true, "!t"))
-	if got, want := e.wa.last(t).text, messages["it"][msgReplyToVoice]; got != want {
-		t.Fatalf("!t = %q, want %q", got, want)
-	}
-
+	gotT := e.wa.last(t).text
 	e.send(e.msg(friend, true, "!transcription"))
 	got := e.wa.last(t).text
-	for _, want := range []string{"Trascrizione automatica", "Globale: disattiva", "Questa chat: non impostata"} {
+	if gotT != got {
+		t.Fatalf("!t = %q, want same status as !transcription = %q", gotT, got)
+	}
+	for _, want := range []string{"Trascrizione automatica", "Globale: disattiva", "Questa chat: non impostata", "rispondi a un vocale"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("!transcription = %q, missing %q", got, want)
 		}
+	}
+
+	e.bot.Experiments = &Experiment{Prober: &fakeProber{}}
+	e.send(e.msg(me, true, "!p"))
+	if got := e.wa.last(t).text; !strings.Contains(got, "Comando ambiguo !p") || !strings.Contains(got, "!password, !probe") {
+		t.Fatalf("Italian ambiguous reply = %q", got)
 	}
 
 	e.send(e.msg(me, true, "!status"))

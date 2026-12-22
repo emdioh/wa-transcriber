@@ -40,6 +40,12 @@
   <h2>Default for chats</h2>
   <label class="check"><input type="checkbox" name="global" {{if .Cfg.Global}}checked{{end}}> Transcribe voice notes in every chat, unless a chat says otherwise</label>
   <p class="hint">Same as <code>!transcription global on|off</code>.</p>
+  <label>Where to deliver transcriptions
+    <select name="delivery">
+      {{range .DeliveryOptions}}<option value="{{.Value}}" {{if eq .Value $.Delivery}}selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </label>
+  <p class="hint">Choose whether transcriptions are posted in the original chat, sent privately to your own chat, or kept only in the Web UI below.</p>
 
   {{if $env}}<p class="hint">Greyed-out fields come from environment variables and cannot be changed here.</p>{{end}}
   <button>Save</button>
@@ -49,23 +55,97 @@
   <h2>Chats with their own setting</h2>
   {{if .Chats}}
   <table>
-    <tr><th>Chat</th><th>Auto-transcription</th><th></th></tr>
+    <tr><th>Chat</th><th>Auto-transcription</th><th>Delivery</th><th></th></tr>
     {{range .Chats}}
     <tr>
-      <td>{{if .Name}}<strong>{{.Name}}</strong><br>{{end}}<span class="muted">{{.Who}}</span></td>
-      <td>{{if .On}}on{{else}}off{{end}}</td>
+      <td>{{if .Name}}<strong>{{.Name}}</strong><br><span class="muted">{{.Who}}</span>{{else}}<strong>{{.Who}}</strong>{{if ne .Who .Chat}}<br><span class="muted">{{.Chat}}</span>{{end}}{{end}}</td>
+      <td>{{if .HasAuto}}{{if .On}}on{{else}}off{{end}}{{else}}default ({{if $.Cfg.Global}}on{{else}}off{{end}}){{end}}</td>
+      <td class="actions">
+        <form method="post" action="/transcription/chat" class="inline-form">
+          {{range .Keys}}<input type="hidden" name="key" value="{{.}}">{{end}}
+          <select name="delivery" aria-label="Delivery mode">
+            <option value="" {{if eq .Delivery ""}}selected{{end}}>Default ({{$.DeliveryShort}})</option>
+            <option value="chat" {{if eq .Delivery "chat"}}selected{{end}}>Original chat</option>
+            <option value="self" {{if eq .Delivery "self"}}selected{{end}}>Self-chat</option>
+            <option value="local" {{if eq .Delivery "local"}}selected{{end}}>Web UI only</option>
+          </select>
+          <button name="action" value="delivery" class="secondary">Set</button>
+        </form>
+      </td>
       <td class="actions">
         <form method="post" action="/transcription/chat">
           {{range .Keys}}<input type="hidden" name="key" value="{{.}}">{{end}}
           <button name="action" value="{{if .On}}off{{else}}on{{end}}" class="secondary">Turn {{if .On}}off{{else}}on{{end}}</button>
-          <button name="action" value="remove" class="link" title="Follow the default again">Remove</button>
+          <button name="action" value="remove" class="link" title="Follow the default again">Reset to default</button>
         </form>
       </td>
     </tr>
     {{end}}
   </table>
   {{else}}
-  <p>None yet. Send <code>!transcription on</code> or <code>off</code> in a chat to add it here.</p>
+  <p>None yet. Toggle a recent chat below or send <code>!t on</code> / <code>!t off</code> in a chat to add it here.</p>
+  {{end}}
+
+  <h3>Recent chats (following default: {{if .Cfg.Global}}on{{else}}off{{end}})</h3>
+  {{if .RecentChats}}
+  <table>
+    <tr><th>Chat</th><th>Last seen</th><th>Auto-transcription</th><th>Delivery</th><th></th></tr>
+    {{range .RecentChats}}
+    <tr>
+      <td>{{if .Name}}<strong>{{.Name}}</strong><br><span class="muted">{{.Who}}</span>{{else}}<strong>{{.Who}}</strong>{{if ne .Who .Chat}}<br><span class="muted">{{.Chat}}</span>{{end}}{{end}}</td>
+      <td class="muted">{{ago .LastSeen}}</td>
+      <td>default ({{if $.Cfg.Global}}on{{else}}off{{end}})</td>
+      <td class="actions">
+        <form method="post" action="/transcription/chat" class="inline-form">
+          {{range .Keys}}<input type="hidden" name="key" value="{{.}}">{{end}}
+          <select name="delivery" aria-label="Delivery mode">
+            <option value="" selected>Default ({{$.DeliveryShort}})</option>
+            <option value="chat">Original chat</option>
+            <option value="self">Self-chat</option>
+            <option value="local">Web UI only</option>
+          </select>
+          <button name="action" value="delivery" class="secondary">Set</button>
+        </form>
+      </td>
+      <td class="actions">
+        <form method="post" action="/transcription/chat">
+          {{range .Keys}}<input type="hidden" name="key" value="{{.}}">{{end}}
+          <button name="action" value="{{if $.Cfg.Global}}off{{else}}on{{end}}" class="secondary">Turn {{if $.Cfg.Global}}off{{else}}on{{end}}</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+  </table>
+  {{else}}
+  <p class="muted">No other recent chats seen yet.</p>
+  {{end}}
+</section>
+
+<section class="card" id="recent">
+  <div class="row spread">
+    <h2>Recent transcriptions</h2>
+    {{if .Transcripts}}
+    <form method="post" action="/transcription/recent/clear">
+      <button class="secondary">Clear</button>
+    </form>
+    {{end}}
+  </div>
+  {{if .Transcripts}}
+  <ul class="transcripts">
+    {{range .Transcripts}}
+    <li class="transcript">
+      <div class="transcript-meta">
+        <strong>{{.Chat}}</strong>{{if and .Sender (ne .Sender .Chat)}} <span class="muted">· {{.Sender}}</span>{{end}}
+        <span class="badge badge-{{.Delivery}}">{{.DeliveryLabel}}</span>
+        {{if .OnDemand}}<span class="badge">!t</span>{{end}}
+        <span class="muted" title="{{datetime .Timestamp}}">{{ago .Timestamp}}</span>
+      </div>
+      <p class="transcript-text">{{.Text}}</p>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="muted">No transcriptions recorded yet.</p>
   {{end}}
 </section>
 {{end}}

@@ -335,8 +335,8 @@ func TestVoiceAutoTranscription(t *testing.T) {
 func TestTCommand(t *testing.T) {
 	e := newEnv(t)
 	e.send(e.msg(friend, true, "!t"))
-	if !strings.Contains(e.wa.last(t).text, "Reply to a voice note") {
-		t.Fatal("hint missing")
+	if r := e.wa.last(t).text; !strings.Contains(r, "Auto-transcription") || !strings.Contains(r, "reply to a voice note") {
+		t.Fatalf("expected status and usage hint, got %q", r)
 	}
 
 	cmd := e.msg(friend, true, "!t")

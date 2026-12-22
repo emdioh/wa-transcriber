@@ -38,3 +38,21 @@ func TestEnvBoolDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestParseListenPort(t *testing.T) {
+	cases := map[string]int{
+		"":               0,
+		":80":            80,
+		":8080":          8080,
+		"127.0.0.1:9090": 9090,
+		"[::1]:8443":     8443,
+		":0":             0,
+		":70000":         0,
+		":http":          0,
+	}
+	for addr, want := range cases {
+		if got := parseListenPort(addr); got != want {
+			t.Errorf("parseListenPort(%q) = %d, want %d", addr, got, want)
+		}
+	}
+}

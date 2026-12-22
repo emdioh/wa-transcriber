@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -37,6 +38,8 @@ type managed struct {
 	pollInterval time.Duration
 	timer        func(time.Duration) <-chan time.Time
 	now          func() time.Time
+	httpPort     uint16
+	mdnsListen   func(ctx context.Context, r *mdns.Responder, ifaces func() []mdns.Iface, log *slog.Logger) error
 
 	mu         sync.Mutex
 	policy     APPolicy
@@ -45,6 +48,7 @@ type managed struct {
 	wifis      map[string]*wifiUnit
 	scanNets   []Network
 	scanAt     time.Time
+	mdnsResp   *mdns.Responder
 }
 
 type ethUnit struct {
@@ -92,6 +96,16 @@ func WithConfigStore(cfg *config.Store) ManagedOption {
 	}
 }
 
+// WithHTTPPort sets the HTTP port advertised in mDNS DNS-SD service records
+// (default 80).
+func WithHTTPPort(port int) ManagedOption {
+	return func(m *managed) {
+		if port > 0 && port <= 65535 {
+			m.httpPort = uint16(port)
+		}
+	}
+}
+
 // NewManaged returns the managed manager. It needs root (it changes
 // interfaces and binds ports 53/67).
 func NewManaged(dataDir string, log *slog.Logger, opts ...ManagedOption) (Manager, error) {
@@ -129,6 +143,8 @@ func newManaged(store *WifiStore, addrs func() []status.Addr, paired func() bool
 		pollInterval: 2 * time.Second,
 		timer:        time.After,
 		now:          time.Now,
+		httpPort:     80,
+		mdnsListen:   mdns.Listen,
 	}
 }
 
@@ -146,20 +162,64 @@ func (m *managed) Start(ctx context.Context) error {
 		m.log.Info("network manager: wifi network from wat.txt saved", "ssid", ssid, "file", m.watTxtPath)
 	}
 	m.log.Info("network manager: interfaces", "ethernet", len(m.eths), "wifi", len(m.wifis))
+	r := m.initMDNS()
 	go m.loop(ctx)
-	go m.serveMDNS(ctx)
+	go m.serveMDNS(ctx, r)
+	return nil
+}
+
+// initMDNS configures the mDNS responder (hostname from wat.txt, HTTP port,
+// fallback MAC) and stores it on m so MDNSHostname and Status can inspect it.
+func (m *managed) initMDNS() *mdns.Responder {
+	name, err := Hostname(m.watTxtPath)
+	if err != nil {
+		m.log.Warn("network manager: hostname in wat.txt ignored, using default", "file", m.watTxtPath, "err", err)
+	}
+	port := m.httpPort
+	if port == 0 {
+		port = 80
+	}
+	r := &mdns.Responder{
+		Name: name,
+		Port: port,
+		MAC:  m.primaryMAC(),
+	}
+	m.mu.Lock()
+	m.mdnsResp = r
+	m.mu.Unlock()
+	m.log.Info("network manager: mdns", "name", r.Hostname(), "port", port)
+	return r
+}
+
+func (m *managed) primaryMAC() net.HardwareAddr {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var ethNames []string
+	for name, u := range m.eths {
+		if u.dev != nil && len(u.dev.MAC) >= 2 {
+			ethNames = append(ethNames, name)
+		}
+	}
+	sort.Strings(ethNames)
+	if len(ethNames) > 0 {
+		return append(net.HardwareAddr(nil), m.eths[ethNames[0]].dev.MAC...)
+	}
+	var wifiNames []string
+	for name, u := range m.wifis {
+		if len(u.mac) >= 2 {
+			wifiNames = append(wifiNames, name)
+		}
+	}
+	sort.Strings(wifiNames)
+	if len(wifiNames) > 0 {
+		return append(net.HardwareAddr(nil), m.wifis[wifiNames[0]].mac...)
+	}
 	return nil
 }
 
 // serveMDNS answers <hostname>.local (from wat.txt, default wa.local) on every
 // interface as soon as it has an address.
-func (m *managed) serveMDNS(ctx context.Context) {
-	name, err := Hostname(m.watTxtPath)
-	if err != nil {
-		m.log.Warn("network manager: hostname in wat.txt ignored, using default", "file", m.watTxtPath, "err", err)
-	}
-	m.log.Info("network manager: mdns", "name", name+".local")
-	r := &mdns.Responder{Name: name}
+func (m *managed) serveMDNS(ctx context.Context, r *mdns.Responder) {
 	ifaces := func() []mdns.Iface {
 		byName := map[string]*mdns.Iface{}
 		for _, a := range m.addrs() {
@@ -179,6 +239,10 @@ func (m *managed) serveMDNS(ctx context.Context) {
 		}
 		return out
 	}
+	listen := m.mdnsListen
+	if listen == nil {
+		listen = mdns.Listen
+	}
 	for ctx.Err() == nil {
 		if len(ifaces()) == 0 {
 			if !sleepCtx(ctx, m.pollInterval) {
@@ -186,7 +250,7 @@ func (m *managed) serveMDNS(ctx context.Context) {
 			}
 			continue
 		}
-		if err := mdns.Listen(ctx, r, ifaces, m.log); err != nil && ctx.Err() == nil {
+		if err := listen(ctx, r, ifaces, m.log); err != nil && ctx.Err() == nil {
 			m.log.Error("network manager: mdns", "err", err)
 			if !sleepCtx(ctx, m.pollInterval) {
 				return
@@ -452,8 +516,40 @@ func (m *managed) Status() Status {
 	if hasWiFi && !anyAPCapable {
 		out.APUnavailableReason = apUnavailableReason
 	}
+	m.mu.Lock()
+	r := m.mdnsResp
+	m.mu.Unlock()
+	if r != nil {
+		out.Hostname = r.Hostname()
+		if rawPeers := r.Peers(); len(rawPeers) > 0 {
+			out.Peers = make([]Peer, len(rawPeers))
+			for i, p := range rawPeers {
+				out.Peers[i] = Peer{
+					Name: p.Name,
+					Host: p.Host,
+					IPs:  p.IPs,
+					Port: p.Port,
+					URL:  p.URL,
+				}
+			}
+		}
+	}
 	return out
 }
+
+// MDNSHostname returns the active mDNS hostname (e.g. "wa.local" or
+// "wa-2.local"), or "" when mDNS is not running.
+func (m *managed) MDNSHostname() string {
+	m.mu.Lock()
+	r := m.mdnsResp
+	m.mu.Unlock()
+	if r == nil {
+		return ""
+	}
+	return r.Hostname()
+}
+
+var _ interface{ MDNSHostname() string } = (*managed)(nil)
 
 // InAPMode reports whether any WiFi interface is running the setup AP.
 func (m *managed) InAPMode() bool {

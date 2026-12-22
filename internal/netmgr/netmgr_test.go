@@ -96,3 +96,21 @@ func TestStatusFromAddrsEmptyAndSorted(t *testing.T) {
 		t.Fatalf("IPs not grouped: %+v", st.Interfaces[0])
 	}
 }
+
+func TestNoneMDNSHostnameEmpty(t *testing.T) {
+	m, err := New("none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, ok := m.(interface{ MDNSHostname() string })
+	if !ok {
+		t.Fatalf("%T does not implement MDNSHostname() string", m)
+	}
+	if got := h.MDNSHostname(); got != "" {
+		t.Fatalf("none.MDNSHostname() = %q, want empty", got)
+	}
+	st := m.Status()
+	if st.Hostname != "" || len(st.Peers) != 0 {
+		t.Fatalf("none.Status() = %+v, want empty Hostname and Peers", st)
+	}
+}

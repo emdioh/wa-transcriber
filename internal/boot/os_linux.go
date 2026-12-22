@@ -40,6 +40,12 @@ func openTTY(path string) (*os.File, error) {
 	return f, nil
 }
 
+// openWriteTTY opens a console/tty device write-only without making it PID 1's
+// controlling terminal and without creating a file if it does not exist.
+func openWriteTTY(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|unix.O_NOCTTY, 0)
+}
+
 // rebootSystem flushes filesystems and asks the kernel to restart.
 func rebootSystem() error {
 	unix.Sync()

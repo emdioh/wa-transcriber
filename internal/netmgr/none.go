@@ -44,6 +44,11 @@ func (n *none) SavedNetworks() []SavedNetwork { return nil }
 // Erase is a no-op in mode none: there are no saved networks.
 func (n *none) Erase() error { return nil }
 
+// MDNSHostname returns "" in mode none (the host owns networking and mDNS).
+func (n *none) MDNSHostname() string { return "" }
+
+var _ interface{ MDNSHostname() string } = (*none)(nil)
+
 // StatusFromAddrs groups non-loopback IPv4 addresses by interface and guesses
 // the kind from the interface name. It is what mode "none" reports.
 func StatusFromAddrs(addrs []status.Addr) Status {

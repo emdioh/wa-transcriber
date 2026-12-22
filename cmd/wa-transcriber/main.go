@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -213,6 +214,23 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	chatsPath := filepath.Join(*dataDir, "chats.json")
+	chats, err := bot.OpenChatTracker(chatsPath)
+	if err != nil {
+		log.Warn("loading recent chats failed, starting empty", "path", chatsPath, "err", err)
+		chats = bot.NewChatTrackerAt(chatsPath)
+	}
+	chats.SetLog(log)
+	chats.SetProtected(func() map[string]bool {
+		return cfg.Get().Transcription.OverriddenKeys()
+	})
+	transcriptsPath := filepath.Join(*dataDir, "transcripts.json")
+	transcripts, err := bot.OpenTranscriptStore(transcriptsPath)
+	if err != nil {
+		log.Warn("loading recent transcriptions failed, starting empty", "path", transcriptsPath, "err", err)
+		transcripts = bot.NewTranscriptStoreAt(transcriptsPath)
+	}
+	transcripts.SetLog(log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -220,7 +238,13 @@ func run() error {
 		go proc.Default().ReapLoop(ctx, "/proc", time.Second)
 	}
 
-	nm, err := netmgr.NewWithData(*networkMode, *dataDir, netmgr.WithConfigStore(cfg))
+	nmOpts := []netmgr.ManagedOption{netmgr.WithConfigStore(cfg)}
+	if *networkMode == "managed" {
+		if port := parseListenPort(*listen); port > 0 {
+			nmOpts = append(nmOpts, netmgr.WithHTTPPort(port))
+		}
+	}
+	nm, err := netmgr.NewWithData(*networkMode, *dataDir, nmOpts...)
 	if err != nil {
 		return err
 	}
@@ -232,6 +256,20 @@ func run() error {
 	}
 	log.Info("network manager started", "mode", *networkMode)
 
+	displayURLs := makeDisplayURLs(*listen, nm, *networkMode == "managed", asInit, status.Addresses)
+	hdmi := boot.NewHDMIConsole("")
+	if displayURLs != nil {
+		go (&boot.URLMonitor{
+			URLs: displayURLs,
+			Out:  hdmi,
+			Log:  log,
+		}).Run(ctx)
+	}
+	var waConsole io.Writer
+	if !(asInit && boot.ConsoleIsTTY("tty1")) {
+		waConsole = hdmi
+	}
+
 	started := time.Now()
 	st := status.New(started)
 	experiments := os.Getenv("WAT_EXPERIMENTS") == "1"
@@ -240,6 +278,8 @@ func run() error {
 		Log:         log,
 		Status:      st,
 		QROut:       os.Stderr,
+		ConsoleOut:  waConsole,
+		DisplayURLs: displayURLs,
 		Experiments: experiments,
 	})
 	if err != nil {
@@ -251,6 +291,7 @@ func run() error {
 	// Effective settings without secrets: never the API key or the password.
 	log.Info("effective settings",
 		"reply_language", config.NormalizeLanguage(cfg.Get().Language),
+		"delivery", config.NormalizeDelivery(cfg.Get().Transcription.Delivery),
 		"provider", ts.Provider,
 		"model", ts.Model,
 		"keep_languages", ts.Keep,
@@ -281,6 +322,8 @@ func run() error {
 		WA:          client,
 		Config:      cfg,
 		Status:      st,
+		Chats:       chats,
+		Transcripts: transcripts,
 		Transcriber: tr,
 		Addrs:       status.Addresses,
 		Network:     netAdapter{nm},
@@ -298,6 +341,12 @@ func run() error {
 		client.Logout(ctx)
 		if err := cfg.Reset(); err != nil {
 			log.Error("erasing config", "err", err)
+		}
+		if err := chats.Reset(); err != nil {
+			log.Error("erasing recent chats", "err", err)
+		}
+		if err := transcripts.Reset(); err != nil {
+			log.Error("erasing recent transcriptions", "err", err)
 		}
 		if err := nm.Erase(); err != nil {
 			log.Error("erasing network settings", "err", err)
@@ -356,6 +405,8 @@ func run() error {
 		ui := web.New(web.Options{
 			Config:         cfg,
 			Status:         st,
+			Chats:          chats,
+			Transcripts:    transcripts,
 			Logs:           logs,
 			LogLevel:       level,
 			WA:             client,
@@ -503,6 +554,20 @@ func listenPort(addr string) string {
 		return port
 	}
 	return "80"
+}
+
+// parseListenPort returns the numeric port from a -listen address, or 0 when
+// disabled or invalid.
+func parseListenPort(addr string) int {
+	p := listenPort(addr)
+	if p == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n <= 0 || n > 65535 {
+		return 0
+	}
+	return n
 }
 
 // updateSettingsAdapter gives the daily check the config store's effective
