@@ -139,6 +139,10 @@ func logProbeRx(log *slog.Logger, now time.Time, v *events.Message) {
 			"value", value,
 			"id", info.ID,
 			"chat", info.Chat,
+			"from_me", info.IsFromMe,
+			"sender", info.Sender,
+			"sender_alt", info.SenderAlt,
+			"is_edit", v.IsEdit,
 			"latency_ms", latencyMS,
 		}
 		if gk != "" {
@@ -157,6 +161,11 @@ func logProbeRx(log *slog.Logger, now time.Time, v *events.Message) {
 				"value", src,
 				"id", info.ID,
 				"chat", info.Chat,
+				"from_me", info.IsFromMe,
+				"sender", info.Sender,
+				"sender_alt", info.SenderAlt,
+				"is_edit", v.IsEdit,
+				"stanza_id", ci.GetStanzaID(),
 				"latency_ms", latencyMS,
 			)
 		}
