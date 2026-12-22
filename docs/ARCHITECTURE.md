@@ -52,6 +52,8 @@ v1, several WhatsApp accounts per device, Internet exposure of the UI.
 | D16 | **A carrier loss never touches the interface address**, and neither does a DHCP rebind: the rootfs overlay ships its own idempotent udhcpc script, and flushing is an explicit `Ethernet.Flush` teardown | Flush on carrier down (M5 as first designed); keep the stock script and pass `udhcpc -R` | Flushing the address on a carrier blip kills the WhatsApp websocket, in-flight uploads and mDNS sockets — and the boards flap right after boot (wat-f2z.9). The destructiveness is in the *script*, not in a client flag: busybox `udhcpc` runs it with `deconfig` before every attempt, and Buildroot's version does `ifconfig $interface 0.0.0.0` there and `ifconfig $interface $ip …` on `bound` — both drop the address. `-R` is worse, not better: it means "release IP on exit", so it runs `deconfig` again on the way out. Our script no-ops on `deconfig` and uses `ip addr replace` (a netlink no-op for an identical address) on `bound`/`renew`; the overlay is rsynced after packages, so it replaces the stock file. |
 | D17 | **Binary updates from GitHub releases, executed from `/data/bin` with three slots (active / previous / pending) and the read-only factory binary as the bootstrap** | Remounting the rootfs rw and overwriting `/usr/bin/wa-transcriber`; full A/B image updates (RAUC, swupdate); a Docker self-update | A running executable cannot be replaced anyway, and the rootfs is read-only by design (D13). Keeping the runtime binary on `/data` makes an update one file write plus one `exec`: no partition, bootloader or image work, and the factory binary on the read-only root can never be damaged by a failed update. Three slots (current, previous, next) is the most a small card needs for rollback; a try counter in `state.json` turns a crash loop into an automatic rollback. Docker is out on purpose: the scratch image has nothing to exec from a volume. Full-image updates wait for a second root slot. |
 | D18 | **Image updates write the inactive of two root slots; the boot partition (FAT) holds the slot choice and the boot counter; `/data` is never touched** | RAUC/SWUpdate bundles + U-Boot bootchooser; overwriting the single root in place | Two root partitions are the minimum honest A/B: a slot being written is never the one running, and `/data` (session, settings) does not move, so an image update cannot cost a re-pairing. The choice must sit where the bootloader can read *and write* it, which on these boards is the FAT boot partition, not ext4 `/data`. RAUC would work but brings a daemon, a D-Bus and a bundle format for one device class; the health gate we already have (M9) is the same idea in 20 lines. Cost: one reflash, because the partition table changes. |
+| D19 | **Barebones appliance: the binary is PID 1 and the only init** on all 4 boards (`init=/usr/bin/wa-transcriber`, `BR2_INIT_NONE=y`, `BR2_SYSTEM_BIN_SH_NONE=y`, BusyBox disabled). There is no `/bin/sh`, `/etc/inittab`, `/etc/init.d/*`, `getty`, `kmod`, `mdev`, `util-linux`, `dnsmasq`, `iw`, or `wpa_cli`. All WiFi and watchdog drivers are compiled built-in (`=y`) with `CONFIG_FW_LOADER=y`. The rootfs contains only `/usr/bin/wa-transcriber`, `e2fsprogs`, `wpa_supplicant`, `hostapd`, WiFi firmware/regdb, and CA certificates. An opt-in pure-Go diagnostic console replaces `getty` with read-only commands (`help`, `uptime`, `mem`, `mounts`, `ip`, `ps`) plus `reboot` | busybox init + `S00boot`/`S01data`/`rcS` scripts; a real unikernel (TamaGo/Unikraft); a hand-written init in C | Delivers what a unikernel buys — one PID 1 process, minimal attack surface with no shell or package bloat, fast boot, pure-Go MBR/mount/DHCP/DNS/SNTP/console paths — while keeping Linux's hardware drivers and `wpa_supplicant`/`hostapd` for WiFi. Fatal errors log to `/dev/kmsg` and reboot via `boot.Crash` (`internal/proc` owns every `Wait` and reaps orphans). |
+
 
 ## 3. Process layout
 
@@ -529,3 +531,65 @@ leaves the marker in place and the next boot copies everything again onto
 identical files, and no source is ever written. Without the marker the device
 boots unpaired, which is the only cost of an interrupted migration and not of
 an interrupted clone.
+
+## 12. Init mode and barebones appliance (D19)
+
+All four board images ship a **barebones Buildroot appliance** (`BR2_INIT_NONE=y`,
+`BR2_SYSTEM_BIN_SH_NONE=y`, `BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_DEVTMPFS=y`,
+`# BR2_PACKAGE_BUSYBOX is not set`) where the bootloader starts the transcriber
+directly as PID 1:
+
+```
+append root=/dev/mmcblk0p2 … init=/usr/bin/wa-transcriber
+```
+
+BusyBox, `/bin/sh`, `/etc/inittab`, `/etc/init.d/*`, `getty`, `kmod`, `mdev`,
+`util-linux`, `dnsmasq`, `iw`, and `wpa_cli` are stripped from every image.
+The read-only rootfs contains only `/usr/bin/wa-transcriber`, `e2fsprogs`
+(`mkfs.ext4`, `e2fsck`), `wpa_supplicant`, `hostapd`, WiFi firmware blobs,
+`wireless-regdb`, and CA certificates. All WiFi and hardware watchdog drivers
+are compiled built-in (`=y`) in `os/board/common/linux.fragment` alongside
+`CONFIG_FW_LOADER=y`, so the kernel probes hardware and loads firmware from
+`/lib/firmware` without `modprobe` or `mdev`.
+
+Everything the legacy boot scripts did is performed in pure Go by `internal/boot`
+before the rest of the program starts, in this order:
+
+| Step | Implementation | Why the order |
+|---|---|---|
+| `mount /proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm` | `mount(2)` syscalls | the memory size, the sysfs device walk and every block node need them |
+| `mount` the tmpfs set (`/tmp`, `/run`, `/var/log`, `/var/lib`, `/var/lib/misc`) | `mount(2)` syscalls | `/etc/resolv.conf` is a symlink into `/tmp` created by `post-build.sh`, so the DHCP client needs `/tmp` mounted first |
+| `Sethostname` from `/etc/hostname` | `sethostname(2)` | nothing else sets the hostname |
+| Bring up `lo` | `SIOCSIFFLAGS` ioctl | local health checks on `127.0.0.1` require loopback up |
+| `/boot` = p1 of the running root's disk, vfat, `ro` | `mount(2)` | `wat.txt` (setup AP key, `console=`) and the image updater read it |
+| Built-in driver check (fallback `modprobe` if present) | `os.Stat(/dev/watchdog)` | no-op when watchdog and WiFi drivers are built-in (`=y`) |
+| Opt-in built-in diagnostic console (`console=` in `wat.txt`) | pure-Go line console on UART / `tty1` / USB CDC-ACM configfs (`ttyGS0`) | started before `/data` so a board with a broken data partition is still inspectable; provides read-only commands (`help`, `uptime`, `mem`, `mounts`, `ip`, `ps`) plus `reboot` with no shell and no arbitrary exec |
+| `/data` = partition labelled `DATA` from p4 up, created via pure-Go MBR + `BLKPG` (`internal/part`) and formatted with `mkfs.ext4` on first boot, plus `/boot/wat-migrate` eMMC migration | `internal/boot/disk.go` + `internal/part` | the session and settings live there, and the boot gate re-execs a binary from it |
+
+The safety rules survive the move to pure Go: an existing `DATA` filesystem is
+never touched, a partition carrying an unknown filesystem is left alone (the
+device runs without `/data` rather than formatting a stranger), and the two
+root slots (`p2`, `p3`) are never candidates whatever their label. `blkid` is
+not needed: the label and filesystem kind are read straight from the superblock
+bytes.
+
+Board defaults live in `initDefaults` (`cmd/wa-transcriber/initmode.go`), and
+the kernel command line overrides any of them with `wat.<flag>=<value>`
+(`wat.network=none` is useful on a bench). PID 1 alone does not switch init
+mode on — a container has PID 1 too — the kernel command line must name the
+binary as `init=`.
+
+Two things follow from being PID 1:
+
+- **A failed setup logs and reboots cleanly.** On a barebones image (no
+  `/sbin/init`), `initFallback` hands off straight to `boot.Crash`, which writes
+  the reason to `/dev/kmsg` (visible on serial and HDMI) and triggers
+  `reboot(2)` — or blocks with the watchdog unpetted if reboot is refused, so
+  the hardware resets within ~20 s either way. (On older images that still carry
+  `/sbin/init`, `initFallback` execs it.)
+- **Exit is a kernel panic.** Unhandled errors or panics in `main` call
+  `boot.Crash` rather than exiting PID 1.
+- **Every child process is ours to reap.** `wpa_supplicant` and `hostapd` can
+  leave reparented children behind; `internal/proc` records every PID the
+  program starts and sweeps zombies every second without stealing exit statuses
+  from `os/exec` (`proc.Run`, `proc.Start`/`proc.Wait`, `proc.CombinedOutput`).

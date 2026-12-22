@@ -6,23 +6,26 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/emdioh/wa-transcriber/internal/config"
 	"github.com/emdioh/wa-transcriber/internal/netmgr/mdns"
+	"github.com/emdioh/wa-transcriber/internal/netmgr/netops"
 	"github.com/emdioh/wa-transcriber/internal/status"
 )
 
 // managed is mode "managed": it discovers the interfaces, drives ethernet,
 // the WiFi client and the setup AP, and runs the policy loop from policy.go.
 type managed struct {
-	fsys FS
-	base string
-	run  Runner
-	log  *slog.Logger
+	fsys        FS
+	base        string
+	run         Runner
+	ops         netops.Ops
+	dhcp        DHCPFunc
+	startServer APServerStart
+	wpaCtrl     func(ctrlDir, ifname string) WPACtrl
+	log         *slog.Logger
 	// store holds the saved WiFi networks (nil: none persisted).
 	store *WifiStore
 	// watTxtPath is the boot file the WiFi details can be provisioned from.
@@ -114,6 +117,7 @@ func newManaged(store *WifiStore, addrs func() []status.Addr, paired func() bool
 		fsys:         osFS{},
 		base:         "/sys/class/net",
 		run:          execRunner{},
+		ops:          netops.Default(),
 		log:          log,
 		store:        store,
 		watTxtPath:   WatTxtPath,
@@ -206,10 +210,25 @@ func (m *managed) discover() error {
 		}
 		switch info.Kind {
 		case KindEthernet:
+			eth := NewEthernet(info.Name, hw, m.ops, m.log)
+			if m.dhcp != nil {
+				eth.DHCP = m.dhcp
+			}
 			m.mu.Lock()
-			m.eths[info.Name] = &ethUnit{dev: NewEthernet(info.Name, hw, m.run, m.log)}
+			m.eths[info.Name] = &ethUnit{dev: eth}
 			m.mu.Unlock()
 		case KindWiFi:
+			client := NewWifiClient(info.Name, hw, m.run, m.ops, m.store, m.log)
+			if m.dhcp != nil {
+				client.DHCP = m.dhcp
+			}
+			if m.wpaCtrl != nil {
+				client.Ctrl = m.wpaCtrl(client.CtrlDir, info.Name)
+			}
+			ap := NewAP(info.Name, hw, m.run, m.ops, m.log)
+			if m.startServer != nil {
+				ap.StartServer = m.startServer
+			}
 			apCapable := m.probeAPCapable(info.Name)
 			if !apCapable {
 				m.log.Warn(apUnavailableReason, "iface", info.Name)
@@ -218,8 +237,8 @@ func (m *managed) discover() error {
 			m.wifis[info.Name] = &wifiUnit{
 				ifname:    info.Name,
 				mac:       hw,
-				client:    NewWifiClient(info.Name, m.run, m.store, m.log),
-				ap:        NewAP(info.Name, hw, m.run, m.log),
+				client:    client,
+				ap:        ap,
 				apCapable: apCapable,
 				state:     stateOff,
 			}
@@ -345,6 +364,7 @@ func (m *managed) stepWiFi(ctx context.Context, info InterfaceInfo) {
 			}
 		}()
 	case actStartAP:
+		u.client.StopDHCP()
 		if err := u.ap.Start(ctx); err != nil {
 			m.log.Error("network manager: start setup AP", "iface", u.ifname, "err", err)
 		}
@@ -537,17 +557,12 @@ func (m *managed) Erase() error {
 	return m.store.Erase()
 }
 
-// currentSSID asks wpa_cli for the SSID we are connected to.
+// currentSSID asks wpa_supplicant for the SSID we are connected to.
 func (u *wifiUnit) currentSSID() string {
 	if u.state != stateConnected {
 		return ""
 	}
-	out, err := u.client.Runner.Run(context.Background(), "wpa_cli", "-p", u.client.CtrlDir, "-i", u.ifname, "status")
-	if err != nil {
-		return ""
-	}
-	_, ssid := parseWPACliStatus(out)
-	return ssid
+	return u.client.CurrentSSID(context.Background())
 }
 
 // stations is a tolerant wrapper for the Status page.
@@ -560,77 +575,15 @@ func (a *AP) stations() int {
 }
 
 // probeAPCapable checks whether ifname's wiphy advertises AP interface mode
-// via `iw phy <phy> info`. If the phy cannot be resolved or `iw` fails or
-// returns unrecognised output, it defaults to true so missing tooling does not
-// falsely suppress the setup AP.
+// via nl80211. If probing fails (e.g. non-Linux or missing interface), it
+// defaults to true so errors do not falsely suppress the setup AP.
 func (m *managed) probeAPCapable(ifname string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	var phy string
-	if b, err := m.fsys.ReadFile(filepath.Join(m.base, ifname, "phy80211", "name")); err == nil {
-		phy = strings.TrimSpace(string(b))
+	if m.ops == nil {
+		return true
 	}
-	if phy == "" {
-		out, err := m.run.Run(ctx, "iw", "dev", ifname, "info")
-		if err != nil {
-			return true
-		}
-		phy = parseWiphyName(out)
-		if phy == "" {
-			return true
-		}
-	}
-	out, err := m.run.Run(ctx, "iw", "phy", phy, "info")
+	supported, err := m.ops.SupportsAP(ifname)
 	if err != nil {
 		return true
 	}
-	supported, ok := parsePhySupportsAP(out)
-	if !ok {
-		return true
-	}
 	return supported
-}
-
-// parseWiphyName extracts the phy name (e.g. "phy0") from `iw dev <if> info`.
-func parseWiphyName(out []byte) string {
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "wiphy" {
-			if strings.HasPrefix(fields[1], "phy") {
-				return fields[1]
-			}
-			if _, err := strconv.Atoi(fields[1]); err == nil {
-				return "phy" + fields[1]
-			}
-		}
-	}
-	return ""
-}
-
-// parsePhySupportsAP parses `iw phy <phy> info` output and reports whether the
-// "Supported interface modes:" section lists "AP". ok is false when the
-// section is absent.
-func parsePhySupportsAP(out []byte) (supported, ok bool) {
-	inModes := false
-	for _, line := range strings.Split(string(out), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !inModes {
-			if trimmed == "Supported interface modes:" {
-				inModes = true
-			}
-			continue
-		}
-		if trimmed == "" {
-			continue
-		}
-		if !strings.HasPrefix(trimmed, "*") {
-			break
-		}
-		mode := strings.TrimSpace(strings.TrimPrefix(trimmed, "*"))
-		if mode == "AP" {
-			return true, true
-		}
-	}
-	return false, inModes
 }

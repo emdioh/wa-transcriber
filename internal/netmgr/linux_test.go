@@ -3,6 +3,7 @@ package netmgr
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -40,9 +41,16 @@ func testSysfs(t *testing.T) string {
 
 func TestManagedStepStartsSetupAP(t *testing.T) {
 	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
+
 	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, testLogger())
 	m.base = testSysfs(t)
 	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
 	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
 	m.now = func() time.Time { return time.Unix(1700000000, 0) }
 	if err := m.discover(); err != nil {
@@ -55,15 +63,29 @@ func TestManagedStepStartsSetupAP(t *testing.T) {
 
 	// No saved networks, not paired -> the setup AP must come up.
 	m.step(context.Background())
-	calls := strings.Join(run.snapshot(), "\n")
-	if !strings.Contains(calls, "ip addr add 192.168.4.1/24 dev wlan0") ||
-		!strings.Contains(calls, "hostapd ") {
-		t.Fatalf("setup AP not started:\n%s", calls)
+	opsCalls := strings.Join(ops.snapshot(), "\n")
+	runCalls := strings.Join(run.snapshot(), "\n")
+	if !strings.Contains(opsCalls, "addr add 192.168.4.1/24 dev wlan0") ||
+		!strings.Contains(runCalls, "hostapd ") {
+		t.Fatalf("setup AP not started:\nops:\n%s\nrun:\n%s", opsCalls, runCalls)
+	}
+	if len(srv.snapshot()) != 1 {
+		t.Fatalf("apsrv starts = %d, want 1", len(srv.snapshot()))
+	}
+	for _, c := range run.snapshot() {
+		if !strings.HasPrefix(c, "hostapd ") {
+			t.Fatalf("unexpected external command: %q", c)
+		}
 	}
 }
 
 func TestManagedStepConnectsToSavedNetwork(t *testing.T) {
 	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	dhcp := newFakeDHCP(true, true)
+	ctrl := newFakeWPACtrl()
+	ctrl.replies["STATUS"] = [][]byte{readTestdata(t, "wpa_status.txt")}
+
 	store := mustWifiStore(t)
 	if err := store.Save("home-wifi", "secret pass"); err != nil {
 		t.Fatal(err)
@@ -71,47 +93,73 @@ func TestManagedStepConnectsToSavedNetwork(t *testing.T) {
 	m := newManaged(store, func() []status.Addr { return nil }, func() bool { return true }, testLogger())
 	m.base = testSysfs(t)
 	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.wpaCtrl = func(_, _ string) WPACtrl { return ctrl }
 	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
 	now := time.Unix(1700000000, 0)
 	m.now = func() time.Time { return now }
 	if err := m.discover(); err != nil {
 		t.Fatal(err)
 	}
-	run.outputs["wpa_cli"] = []string{string(readTestdata(t, "wpa_status.txt"))}
+	for _, u := range m.wifis {
+		u.client.ConfPath = filepath.Join(t.TempDir(), "wpa.conf")
+		u.client.CtrlDir = filepath.Join(t.TempDir(), "wpa")
+		u.client.PollInterval = time.Millisecond
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go func() { defer wg.Done(); m.step(context.Background()); time.Sleep(50 * time.Millisecond) }()
+	go func() { defer wg.Done(); m.step(ctx); time.Sleep(50 * time.Millisecond) }()
 	wg.Wait()
 
 	calls := strings.Join(run.snapshot(), "\n")
-	if !strings.Contains(calls, "wpa_supplicant -i wlan0 -D nl80211 -c /run/wat/wpa.conf") {
+	if !strings.Contains(calls, "wpa_supplicant -i wlan0 -D nl80211 -c ") {
 		t.Fatalf("wpa_supplicant not started:\n%s", calls)
 	}
+	for _, c := range run.snapshot() {
+		if !strings.HasPrefix(c, "wpa_supplicant ") {
+			t.Fatalf("unexpected external command: %q", c)
+		}
+	}
+	dhcp.waitFor(t, "dhcp wlan0")
 }
 
 func TestManagedStepPolicyNever(t *testing.T) {
 	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
+
 	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, testLogger())
 	m.base = testSysfs(t)
 	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
 	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
 	m.now = func() time.Time { return time.Now() }
-	for _, u := range m.wifis {
-		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
-		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
-	}
 	if err := m.SetAPPolicy(APNever); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.discover(); err != nil {
 		t.Fatal(err)
 	}
+	for _, u := range m.wifis {
+		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
+		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
+	}
 	m.step(context.Background())
 	for _, c := range run.snapshot() {
 		if strings.Contains(c, "hostapd") {
 			t.Fatalf("hostapd started with policy never: %v", run.snapshot())
 		}
+	}
+	if len(srv.snapshot()) != 0 {
+		t.Fatalf("apsrv started with policy never: %v", srv.snapshot())
 	}
 }
 
@@ -129,14 +177,27 @@ func TestManagedSetAPPolicyValidates(t *testing.T) {
 
 func TestManagedStatusAndSaveForget(t *testing.T) {
 	store := mustWifiStore(t)
+	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	ctrl := newFakeWPACtrl()
+	ctrl.replies["STATUS"] = [][]byte{readTestdata(t, "wpa_status.txt")}
+
 	m := newManaged(store, func() []status.Addr {
 		return []status.Addr{{Interface: "eth0", IP: "10.0.0.5"}}
 	}, func() bool { return true }, testLogger())
 	m.base = testSysfs(t)
-	m.run = newFakeRunner(nil)
+	m.run = run
+	m.ops = ops
+	m.wpaCtrl = func(_, _ string) WPACtrl { return ctrl }
 	if err := m.discover(); err != nil {
 		t.Fatal(err)
 	}
+	for _, u := range m.wifis {
+		u.client.ConfPath = filepath.Join(t.TempDir(), "wpa.conf")
+		u.client.CtrlDir = filepath.Join(t.TempDir(), "wpa")
+		u.state = stateConnected
+	}
+
 	st := m.Status()
 	byName := map[string]Interface{}
 	for _, i := range st.Interfaces {
@@ -145,6 +206,13 @@ func TestManagedStatusAndSaveForget(t *testing.T) {
 	if byName["eth0"].IPs == nil || byName["eth0"].IPs[0] != "10.0.0.5" {
 		t.Fatalf("eth0 = %+v", byName["eth0"])
 	}
+	if byName["wlan0"].SSID != "home-wifi" {
+		t.Fatalf("wlan0 SSID = %q, want home-wifi", byName["wlan0"].SSID)
+	}
+	if len(run.snapshot()) != 0 {
+		t.Fatalf("Status invoked external commands: %v", run.snapshot())
+	}
+
 	if err := m.SaveNetwork("home", "secret pass"); err != nil {
 		t.Fatal(err)
 	}
@@ -164,9 +232,9 @@ func TestManagedStatusAndSaveForget(t *testing.T) {
 
 // A freshly booted board has eth0 administratively down, so its carrier file
 // reads 0 and no later false->true transition ever happens unless somebody
-// lifts the link. The first poll must therefore drive Ethernet.Up (ip link
-// set up, then DHCP) even when the carrier reads 0, or the BeagleBone Black
-// never gets a DHCP client running at all.
+// lifts the link. The first poll must therefore drive Ethernet.Up (LinkUp,
+// then DHCP) even when the carrier reads 0, or the BeagleBone Black never gets
+// a DHCP client running at all.
 func TestManagedFirstPollDrivesEthernetWithCarrierDown(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "net")
 	for _, name := range []string{"eth0"} {
@@ -182,32 +250,36 @@ func TestManagedFirstPollDrivesEthernetWithCarrierDown(t *testing.T) {
 		}
 	}
 
-	run := newFakeRunner(map[string][]error{"udhcpc": {nil}})
+	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	dhcp := newFakeDHCP(true)
 	m := newManaged(nil, func() []status.Addr { return nil }, func() bool { return true }, testLogger())
 	m.base = base
 	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
 	if err := m.discover(); err != nil {
 		t.Fatal(err)
 	}
 
 	m.step(context.Background())
-	calls := run.waitFor(t, "udhcpc")
-	joined := strings.Join(calls, "\n")
-	if !strings.Contains(joined, "ip link set eth0 up") {
-		t.Errorf("the first poll did not lift the link:\n%s", joined)
+	dhcpCalls := dhcp.waitFor(t, "dhcp eth0")
+	opsCalls := strings.Join(ops.snapshot(), "\n")
+	if !strings.Contains(opsCalls, "link up eth0") {
+		t.Errorf("the first poll did not lift the link:\n%s", opsCalls)
 	}
-	if !strings.Contains(joined, "udhcpc -n -i eth0 -f -q -t 5 -T 3 -s /usr/share/udhcpc/default.script") {
-		t.Errorf("the first poll did not run the DHCP client:\n%s", joined)
+	if strings.Contains(opsCalls, "addr flush") {
+		t.Errorf("the first poll flushed addresses instead of bringing the link up:\n%s", opsCalls)
 	}
-	if strings.Contains(joined, "ip addr flush") {
-		t.Errorf("the first poll flushed addresses instead of bringing the link up:\n%s", joined)
+	if len(run.snapshot()) != 0 {
+		t.Errorf("ethernet exec'd external commands: %v", run.snapshot())
 	}
 
 	// The next poll sees the same carrier: no second run.
 	m.step(context.Background())
 	time.Sleep(50 * time.Millisecond)
-	if got := len(run.snapshot()); got != len(calls) {
-		t.Errorf("a repeated poll re-ran commands: %v", run.snapshot())
+	if got := len(dhcp.snapshot()); got != len(dhcpCalls) {
+		t.Errorf("a repeated poll re-ran DHCP: %v", dhcp.snapshot())
 	}
 }
 
@@ -229,10 +301,14 @@ func TestManagedCarrierFlapKeepsEthernetAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	run := newFakeRunner(map[string][]error{"udhcpc": {nil, nil}})
+	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	dhcp := newFakeDHCP(true, true, true)
 	m := newManaged(nil, func() []status.Addr { return nil }, func() bool { return true }, testLogger())
 	m.base = base
 	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
 	if err := m.discover(); err != nil {
 		t.Fatal(err)
 	}
@@ -266,96 +342,36 @@ func TestManagedCarrierFlapKeepsEthernetAddress(t *testing.T) {
 	}
 	step() // carrier back up: DHCP again
 
-	calls := strings.Join(run.snapshot(), "\n")
-	if strings.Contains(calls, "ip addr flush") {
-		t.Fatalf("the boot flap flushed the address:\n%s", calls)
+	opsCalls := strings.Join(ops.snapshot(), "\n")
+	if strings.Contains(opsCalls, "addr flush") {
+		t.Fatalf("the boot flap flushed the address:\n%s", opsCalls)
 	}
-	if !strings.Contains(calls, "ip link set eth0 down") && strings.Count(calls, "udhcpc ") != 3 {
-		t.Fatalf("dhcp did not run on every carrier-up event:\n%s", calls)
+	if strings.Contains(opsCalls, "link down") {
+		t.Fatalf("the boot flap took the link down:\n%s", opsCalls)
 	}
-}
-
-const (
-	iwPhyStationOnly = `Wiphy phy0
-	wiphy index: 0
-	max # scan SSIDs: 4
-	Supported interface modes:
-		 * managed
-		 * monitor
-	Band 1:
-		Frequencies:
-			* 2412 MHz [1] (20.0 dBm)
-`
-	iwPhyAPCapable = `Wiphy phy0
-	wiphy index: 0
-	max # scan SSIDs: 4
-	Supported interface modes:
-		 * IBSS
-		 * managed
-		 * AP
-		 * AP/VLAN
-		 * monitor
-	Band 1:
-		Frequencies:
-			* 2412 MHz [1] (20.0 dBm)
-`
-	iwDevWlan0Info = `Interface wlan0
-	ifindex 3
-	wdev 0x1
-	addr 00:11:22:33:44:55
-	type managed
-	wiphy 0
-`
-)
-
-func TestParsePhySupportsAP(t *testing.T) {
-	cases := []struct {
-		name        string
-		out         string
-		wantSupport bool
-		wantOK      bool
-	}{
-		{"AP capable", iwPhyAPCapable, true, true},
-		{"station only (rtl8xxxu)", iwPhyStationOnly, false, true},
-		{"AP/VLAN without AP", "Supported interface modes:\n\t * managed\n\t * AP/VLAN\nBand 1:\n", false, true},
-		{"missing section", "Wiphy phy0\n\twiphy index: 0\n", false, false},
-		{"empty output", "", false, false},
+	if len(dhcp.snapshot()) != 3 {
+		t.Fatalf("dhcp did not run on every carrier-up event: %v", dhcp.snapshot())
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			gotSupport, gotOK := parsePhySupportsAP([]byte(c.out))
-			if gotSupport != c.wantSupport || gotOK != c.wantOK {
-				t.Errorf("parsePhySupportsAP = (%v, %v), want (%v, %v)", gotSupport, gotOK, c.wantSupport, c.wantOK)
-			}
-		})
-	}
-}
-
-func TestParseWiphyName(t *testing.T) {
-	if got := parseWiphyName([]byte(iwDevWlan0Info)); got != "phy0" {
-		t.Fatalf("parseWiphyName = %q, want phy0", got)
-	}
-	if got := parseWiphyName([]byte("\twiphy phy2\n")); got != "phy2" {
-		t.Fatalf("parseWiphyName = %q, want phy2", got)
-	}
-	if got := parseWiphyName([]byte("Interface wlan0\n")); got != "" {
-		t.Fatalf("parseWiphyName = %q, want empty", got)
+	if len(run.snapshot()) != 0 {
+		t.Fatalf("ethernet exec'd external commands: %v", run.snapshot())
 	}
 }
 
 func TestManagedStationOnlyPhySkipsAPAndReportsReason(t *testing.T) {
-	base := testSysfs(t)
-	if err := os.WriteFile(filepath.Join(base, "wlan0", "phy80211", "name"), []byte("phy0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	run := newFakeRunner(nil)
-	run.outputs["iw"] = []string{iwPhyStationOnly}
+	ops := newFakeOps()
+	ops.supportsAP = false
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
 
 	var logBuf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&logBuf, nil))
 	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, log)
-	m.base = base
+	m.base = testSysfs(t)
 	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
 	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
 	m.now = func() time.Time { return time.Unix(1700000000, 0) }
 
@@ -373,37 +389,45 @@ func TestManagedStationOnlyPhySkipsAPAndReportsReason(t *testing.T) {
 		t.Fatalf("APUnavailableReason = %q, want %q", st.APUnavailableReason, apUnavailableReason)
 	}
 
-	// Under both auto and always, hostapd must never be called.
+	// Under both auto and always, hostapd and apsrv must never be started.
 	m.step(context.Background())
 	if err := m.SetAPPolicy(APAlways); err != nil {
 		t.Fatal(err)
 	}
 	m.step(context.Background())
 
-	calls := run.snapshot()
-	if !strings.Contains(strings.Join(calls, "\n"), "iw phy phy0 info") {
-		t.Fatalf("expected iw phy phy0 info probe; calls: %v", calls)
+	opsCalls := strings.Join(ops.snapshot(), "\n")
+	if !strings.Contains(opsCalls, "supports ap wlan0") {
+		t.Fatalf("expected supports ap wlan0 probe; ops calls:\n%s", opsCalls)
 	}
-	for _, c := range calls {
+	for _, c := range run.snapshot() {
 		if strings.Contains(c, "hostapd") {
-			t.Fatalf("hostapd was called on a station-only phy: %v", calls)
+			t.Fatalf("hostapd was called on a station-only phy: %v", run.snapshot())
 		}
+	}
+	if len(srv.snapshot()) != 0 {
+		t.Fatalf("apsrv started on station-only phy: %v", srv.snapshot())
 	}
 	if count := strings.Count(logBuf.String(), apUnavailableReason); count != 1 {
 		t.Fatalf("expected AP unavailable warning logged once, got %d:\n%s", count, logBuf.String())
 	}
 }
 
-func TestManagedAPCapablePhyViaIWDevFallbackStartsAP(t *testing.T) {
-	base := testSysfs(t) // no phy80211/name -> falls back to `iw dev wlan0 info`
+func TestManagedAPCapablePhyStartsAP(t *testing.T) {
 	run := newFakeRunner(nil)
-	run.outputs["iw"] = []string{iwDevWlan0Info, iwPhyAPCapable}
+	ops := newFakeOps()
+	ops.supportsAP = true
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
 
 	var logBuf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&logBuf, nil))
 	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, log)
-	m.base = base
+	m.base = testSysfs(t)
 	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
 	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
 	m.now = func() time.Time { return time.Unix(1700000000, 0) }
 
@@ -423,12 +447,45 @@ func TestManagedAPCapablePhyViaIWDevFallbackStartsAP(t *testing.T) {
 	}
 
 	m.step(context.Background())
-	calls := strings.Join(run.snapshot(), "\n")
-	if !strings.Contains(calls, "iw dev wlan0 info") || !strings.Contains(calls, "iw phy phy0 info") {
-		t.Fatalf("expected iw dev + iw phy probe:\n%s", calls)
+	if !strings.Contains(strings.Join(ops.snapshot(), "\n"), "supports ap wlan0") {
+		t.Fatalf("expected supports ap wlan0 probe; ops calls: %v", ops.snapshot())
 	}
-	if !strings.Contains(calls, "hostapd ") {
-		t.Fatalf("hostapd not started on AP-capable phy:\n%s", calls)
+	if !strings.Contains(strings.Join(run.snapshot(), "\n"), "hostapd ") {
+		t.Fatalf("hostapd not started on AP-capable phy: %v", run.snapshot())
+	}
+}
+
+func TestManagedAPProbeErrorDefaultsToCapable(t *testing.T) {
+	run := newFakeRunner(nil)
+	ops := newFakeOps()
+	ops.supportsAP = false
+	ops.supportsAPErr = errors.New("nl80211 unavailable")
+	dhcp := newFakeDHCP(true)
+	srv := &fakeAPServer{}
+
+	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, testLogger())
+	m.base = testSysfs(t)
+	m.run = run
+	m.ops = ops
+	m.dhcp = dhcp.fn()
+	m.startServer = srv.start()
+	m.timer = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+	m.now = func() time.Time { return time.Unix(1700000000, 0) }
+
+	if err := m.discover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range m.wifis {
+		u.ap.HostapdConfPath = filepath.Join(t.TempDir(), "hostapd.conf")
+		u.ap.WatTxtPath = filepath.Join(t.TempDir(), "wat.txt")
+	}
+
+	if got := m.Status().APUnavailableReason; got != "" {
+		t.Fatalf("APUnavailableReason = %q, want empty on probe error", got)
+	}
+	m.step(context.Background())
+	if !strings.Contains(strings.Join(run.snapshot(), "\n"), "hostapd ") {
+		t.Fatalf("hostapd not started when probe failed: %v", run.snapshot())
 	}
 }
 
