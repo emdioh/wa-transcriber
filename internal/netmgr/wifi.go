@@ -290,11 +290,18 @@ func (w *WifiClient) scanOnDemand(ctx context.Context) ([]Network, error) {
 	if err != nil {
 		return nil, fmt.Errorf("wifi: start wpa_supplicant for scan: %w", err)
 	}
+	waitDone := make(chan error, 1)
+	if wait != nil {
+		go func() { waitDone <- wait() }()
+	} else {
+		close(waitDone)
+	}
+	exited := false
 	defer func() {
 		stop()
 		cancel()
-		if wait != nil {
-			_ = wait()
+		if !exited {
+			<-waitDone
 		}
 	}()
 
@@ -302,6 +309,17 @@ func (w *WifiClient) scanOnDemand(ctx context.Context) ([]Network, error) {
 	var lastErr error
 	ready := false
 	for {
+		select {
+		case err, ok := <-waitDone:
+			if ok {
+				exited = true
+				if err != nil {
+					return nil, fmt.Errorf("wifi: wpa_supplicant exited before ready: %w", err)
+				}
+				return nil, fmt.Errorf("wifi: wpa_supplicant exited before control socket was ready")
+			}
+		default:
+		}
 		if _, err := w.ctrl().Command(ctx, "PING"); err == nil {
 			ready = true
 			break
@@ -314,8 +332,21 @@ func (w *WifiClient) scanOnDemand(ctx context.Context) ([]Network, error) {
 		if !time.Now().Before(readyDeadline) {
 			break
 		}
-		if !sleepCtx(ctx, w.scanPollInterval()) {
+		t := time.NewTimer(w.scanPollInterval())
+		select {
+		case err, ok := <-waitDone:
+			t.Stop()
+			if ok {
+				exited = true
+				if err != nil {
+					return nil, fmt.Errorf("wifi: wpa_supplicant exited before ready: %w", err)
+				}
+				return nil, fmt.Errorf("wifi: wpa_supplicant exited before control socket was ready")
+			}
+		case <-ctx.Done():
+			t.Stop()
 			return nil, ctx.Err()
+		case <-t.C:
 		}
 	}
 	if !ready {
