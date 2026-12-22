@@ -20,12 +20,13 @@ import (
 )
 
 type fakeRunner struct {
-	mu       sync.Mutex
-	calls    []string
-	script   map[string][]error
-	outputs  map[string][]string
-	startErr error
-	stopped  int
+	mu        sync.Mutex
+	calls     []string
+	script    map[string][]error
+	outputs   map[string][]string
+	startErr  error
+	startHook func(name string, args []string) (func(), func() error, error)
+	stopped   int
 }
 
 func newFakeRunner(script map[string][]error) *fakeRunner {
@@ -51,10 +52,15 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte
 
 func (f *fakeRunner) Start(_ context.Context, name string, args ...string) (func(), func() error, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
-	if f.startErr != nil {
-		return nil, nil, f.startErr
+	hook := f.startHook
+	startErr := f.startErr
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(name, args)
+	}
+	if startErr != nil {
+		return nil, nil, startErr
 	}
 	stop := func() {
 		f.mu.Lock()

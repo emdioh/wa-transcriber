@@ -2,10 +2,13 @@ package netmgr
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -213,4 +216,104 @@ func mustWifiStore(t *testing.T) *WifiStore {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func TestWifiScanStartsTemporaryWPASupplicantWhenNotRunning(t *testing.T) {
+	tmp := t.TempDir()
+	confPath := filepath.Join(tmp, "wpa.conf")
+	ctrlDir := filepath.Join(tmp, "wpa")
+	scanBody := readTestdata(t, "scan_results.txt")
+
+	var mu sync.Mutex
+	started := false
+	stopped := false
+	scanResultsCalls := 0
+
+	r := newFakeRunner(nil)
+	r.startHook = func(name string, args []string) (func(), func() error, error) {
+		mu.Lock()
+		started = true
+		mu.Unlock()
+		done := make(chan struct{})
+		return func() {
+				mu.Lock()
+				if !stopped {
+					stopped = true
+					close(done)
+				}
+				mu.Unlock()
+			}, func() error {
+				<-done
+				return nil
+			}, nil
+	}
+
+	ctrl := &funcWPACtrl{fn: func(_ context.Context, cmd string) ([]byte, error) {
+		mu.Lock()
+		isStarted := started
+		isStopped := stopped
+		mu.Unlock()
+		if !isStarted || isStopped {
+			return nil, fmt.Errorf("wpactrl: send %q: %w", cmd, syscall.ENOENT)
+		}
+		switch cmd {
+		case "PING":
+			return []byte("PONG\n"), nil
+		case "SCAN":
+			return []byte("FAIL-BUSY\n"), nil
+		case "SCAN_RESULTS":
+			mu.Lock()
+			scanResultsCalls++
+			n := scanResultsCalls
+			mu.Unlock()
+			if n == 1 {
+				// Simulate async scan still in flight on the first poll.
+				return []byte("bssid / frequency / signal level / flags / ssid\n"), nil
+			}
+			return scanBody, nil
+		default:
+			return nil, fmt.Errorf("unexpected cmd %q", cmd)
+		}
+	}}
+
+	w := NewWifiClient("wlan0", testMAC(), r, newFakeOps(), mustWifiStore(t), testLogger())
+	w.Ctrl = ctrl
+	w.ConfPath = confPath
+	w.CtrlDir = ctrlDir
+	w.ScanReadyTimeout = time.Second
+	w.ScanWait = time.Second
+	w.ScanPollInterval = time.Millisecond
+
+	nets, err := w.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(nets) != 3 || nets[0].SSID != "home-wifi" {
+		t.Fatalf("nets = %+v", nets)
+	}
+	if _, err := os.Stat(confPath); err != nil {
+		t.Fatalf("expected wpa.conf to be written: %v", err)
+	}
+	mu.Lock()
+	wasStopped := stopped
+	polls := scanResultsCalls
+	mu.Unlock()
+	if !wasStopped {
+		t.Fatal("expected temporary wpa_supplicant to be stopped after Scan")
+	}
+	if polls < 2 {
+		t.Fatalf("expected SCAN_RESULTS to poll past empty initial reply, got %d polls", polls)
+	}
+	calls := strings.Join(r.snapshot(), "\n")
+	if !strings.Contains(calls, "wpa_supplicant -i wlan0 -D nl80211 -c "+confPath) {
+		t.Fatalf("expected wpa_supplicant start, got:\n%s", calls)
+	}
+}
+
+type funcWPACtrl struct {
+	fn func(ctx context.Context, cmd string) ([]byte, error)
+}
+
+func (f *funcWPACtrl) Command(ctx context.Context, cmd string) ([]byte, error) {
+	return f.fn(ctx, cmd)
 }
