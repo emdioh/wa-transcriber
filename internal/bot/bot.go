@@ -239,10 +239,18 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 	if b.Status != nil {
 		b.Status.MessageSeen(m.Time)
 	}
+	isCoord := m.Claim != nil || m.TranscriptionOf != ""
 	if m.IsEdit || !b.recent(m.Time) {
+		if isCoord {
+			b.log().Info("coord: signal dropped by filter", "id", m.ID, "chat", m.Chat,
+				"is_edit", m.IsEdit, "recent", b.recent(m.Time), "msg_time", m.Time, "started", b.Started)
+		}
 		return
 	}
 	if !b.firstTime(m.Chat.String() + "/" + m.ID) {
+		if isCoord {
+			b.log().Info("coord: signal dropped as duplicate", "id", m.ID, "chat", m.Chat)
+		}
 		return
 	}
 	// Coordination signals are not commands and never produce a reply; they
@@ -258,13 +266,29 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 				if sender.IsEmpty() {
 					sender = m.Sender
 				}
-				b.Coord.ObserveClaim(chat, m.Claim.VoiceID, sender, m.Time)
+				if m.Claim.VoiceID == "" || sender.IsEmpty() {
+					b.log().Info("coord: claim ignored (missing fields)", "id", m.ID, "chat", chat,
+						"voice_id", m.Claim.VoiceID, "sender", sender)
+				} else {
+					b.Coord.ObserveClaim(chat, m.Claim.VoiceID, sender, m.Time)
+				}
+			} else {
+				b.log().Info("coord: claim ignored (from_me)", "id", m.ID, "chat", m.Chat,
+					"voice_id", m.Claim.VoiceID, "sender", m.Sender)
 			}
 			return
 		}
 		if m.TranscriptionOf != "" {
 			if !m.FromMe {
-				b.Coord.ObserveTranscription(m.Chat, m.TranscriptionOf, m.Sender)
+				if m.Sender.IsEmpty() {
+					b.log().Info("coord: transcription ignored (empty sender)", "id", m.ID, "chat", m.Chat,
+						"voice_id", m.TranscriptionOf)
+				} else {
+					b.Coord.ObserveTranscription(m.Chat, m.TranscriptionOf, m.Sender)
+				}
+			} else {
+				b.log().Info("coord: transcription ignored (from_me)", "id", m.ID, "chat", m.Chat,
+					"voice_id", m.TranscriptionOf, "sender", m.Sender)
 			}
 			return
 		}
