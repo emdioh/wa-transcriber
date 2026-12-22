@@ -193,3 +193,42 @@ func TestDevicePresentsAsChromeOnUbuntu(t *testing.T) {
 		t.Errorf("UserAgent OsVersion = %q, want %q", got, v.String())
 	}
 }
+
+func TestConvertClaimCanonicalizesLIDSenderAlt(t *testing.T) {
+	group := types.NewJID("120363435027523436", types.GroupServer)
+	lid := types.NewJID("123456789012345", types.HiddenUserServer)
+	pn := types.NewJID("393471234567", types.DefaultUserServer)
+
+	evt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:      group,
+				Sender:    lid,
+				SenderAlt: pn,
+				IsGroup:   true,
+			},
+			ID: "CLAIM1",
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key: &waCommon.MessageKey{
+					RemoteJID: proto.String(group.String()),
+					ID:        proto.String("VOICE1"),
+				},
+				Text:        proto.String(""),
+				GroupingKey: proto.String(ClaimGroupingKey),
+			},
+		},
+	}
+
+	m := convert(evt)
+	if m == nil || m.Claim == nil {
+		t.Fatalf("convert(claim) = %+v, want Claim", m)
+	}
+	if m.Claim.Sender != pn {
+		t.Fatalf("Claim.Sender = %v, want canonical phone JID %v", m.Claim.Sender, pn)
+	}
+	if m.Claim.VoiceID != "VOICE1" {
+		t.Fatalf("Claim.VoiceID = %q, want VOICE1", m.Claim.VoiceID)
+	}
+}

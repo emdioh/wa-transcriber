@@ -71,6 +71,10 @@ type Message struct {
 type ClaimInfo struct {
 	VoiceID string
 	Chat    types.JID
+	// Sender is the canonical (phone-number when known) JID of the claiming
+	// peer, so crossing-claim ranks agree even when WhatsApp addresses group
+	// senders by LID.
+	Sender types.JID
 }
 
 // QuotedMessage is the replied-to message as embedded in the reply.
@@ -246,11 +250,15 @@ func (b *Bot) Handle(ctx context.Context, m *Message) {
 	if b.Coord != nil {
 		if m.Claim != nil {
 			if !m.FromMe {
-				chat := m.Claim.Chat
+				chat := m.Chat
 				if chat.IsEmpty() {
-					chat = m.Chat
+					chat = m.Claim.Chat
 				}
-				b.Coord.ObserveClaim(chat, m.Claim.VoiceID, m.Sender, m.Time)
+				sender := m.Claim.Sender
+				if sender.IsEmpty() {
+					sender = m.Sender
+				}
+				b.Coord.ObserveClaim(chat, m.Claim.VoiceID, sender, m.Time)
 			}
 			return
 		}
@@ -307,6 +315,7 @@ func (b *Bot) onVoice(ctx context.Context, m *Message) {
 func (b *Bot) transcribeLeased(ctx context.Context, chat types.JID, v Voice, lease Lease) {
 	text, err := b.transcribeText(ctx, v)
 	if err != nil {
+		b.logTranscribeError(chat, v.Quote.ID, err)
 		return
 	}
 	if !lease.StillMine() {
@@ -326,7 +335,23 @@ func (b *Bot) transcribe(ctx context.Context, chat types.JID, v Voice, cmd *Mess
 	}
 	if cmd != nil {
 		b.reportTranscribeError(ctx, cmd, err)
+		return
 	}
+	b.logTranscribeError(chat, v.Quote.ID, err)
+}
+
+func (b *Bot) logTranscribeError(chat types.JID, msgID string, err error) {
+	if errors.Is(err, ErrNotConfigured) {
+		b.mu.Lock()
+		warn := !b.warnedNoTr
+		b.warnedNoTr = true
+		b.mu.Unlock()
+		if warn {
+			b.log().Warn("transcription not configured: voice notes are ignored")
+		}
+		return
+	}
+	b.log().Error("transcription failed", "chat", chat, "msg", msgID, "err", err)
 }
 
 // transcribeText runs the provider call plus the "no speech" normalisation.

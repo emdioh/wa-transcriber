@@ -400,12 +400,19 @@ func (c *Client) onEvent(evt any) {
 	}
 }
 
-// convert hooks M2 experiment logging (when enabled) before converting v.
+// convert hooks M2 experiment logging (when enabled) before converting v, and
+// resolves LID claim senders to phone-number JIDs when known so peers hash
+// identical JIDs for crossing-claim tie-breaking.
 func (c *Client) convert(v *events.Message) *bot.Message {
 	if c.opts.Experiments {
 		c.logProbeRx(v)
 	}
-	return convert(v)
+	m := convert(v)
+	if m != nil && m.Claim != nil && m.Claim.Sender.Server == types.HiddenUserServer &&
+		c.cli != nil && c.cli.Store != nil && c.cli.Store.LIDs != nil {
+		m.Claim.Sender = c.CanonicalChat(context.Background(), m.Claim.Sender)
+	}
+	return m
 }
 
 // convert extracts the fields the bot needs; nil for messages to ignore.
@@ -447,9 +454,14 @@ func convert(v *events.Message) *bot.Message {
 	// A claim is an empty reaction carrying our grouping key: invisible in
 	// every official client (no reaction is sent, one is removed).
 	if r := msg.GetReactionMessage(); r != nil && r.GetGroupingKey() == ClaimGroupingKey {
+		sender := info.Sender.ToNonAD()
+		if sender.Server != types.DefaultUserServer && info.SenderAlt.Server == types.DefaultUserServer {
+			sender = info.SenderAlt.ToNonAD()
+		}
 		m.Claim = &bot.ClaimInfo{
 			VoiceID: r.GetKey().GetID(),
 			Chat:    chatOfKey(r.GetKey()),
+			Sender:  sender,
 		}
 	}
 	if a := msg.GetAudioMessage(); isVoice(a) {

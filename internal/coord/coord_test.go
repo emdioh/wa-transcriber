@@ -399,6 +399,41 @@ func TestContextCancellationReturns(t *testing.T) {
 	}
 }
 
+func TestHigherRankPeerClaimDuringDelayStandsDown(t *testing.T) {
+	// Reproduces a real two-account bug: when the voice-note sender (FromMe=true,
+	// delay=0) claims first while a peer with a lower hash rank is still in its
+	// delay window, the peer must stand down immediately instead of ignoring the
+	// higher-rank claim and sending a competing claim.
+	clk := newClock(false)
+	sig := &fakeSignals{}
+	c := newCoord(voice, sig, clk, true)
+	peer := higherPeerFor(t, "V12", voice)
+
+	done := make(chan *Lease, 1)
+	go func() { done <- c.Acquire(ctxT(t), Voice{Chat: chat, ID: "V12", Sender: peer}) }()
+
+	clk.waitArmed(t, 1) // our pre-claim delay
+	c.ObserveClaim(chat, "V12", peer, clk.Now())
+	clk.waitArmed(t, 2) // stood down immediately; watchdog armed
+	if got := sig.claimed(); len(got) != 0 {
+		t.Fatalf("sent competing claim after peer already claimed during delay: %v", got)
+	}
+	c.ObserveTranscription(chat, "V12", peer)
+
+	select {
+	case lease := <-done:
+		if lease != nil {
+			t.Fatal("must return nil once peer posts tagged transcription")
+		}
+		claims, stoodDown, tookOver, _ := c.Counters()
+		if claims != 0 || stoodDown != 1 || tookOver != 0 {
+			t.Fatalf("counters: claims=%d stood=%d took=%d", claims, stoodDown, tookOver)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Acquire did not return after peer transcription")
+	}
+}
+
 func rankOf(voiceID string, j types.JID) uint64 {
 	c := &Coordinator{}
 	return c.rankUnlocked(voiceID, j)
