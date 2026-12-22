@@ -317,3 +317,50 @@ type funcWPACtrl struct {
 func (f *funcWPACtrl) Command(ctx context.Context, cmd string) ([]byte, error) {
 	return f.fn(ctx, cmd)
 }
+
+func TestWifiScanSurfacesEarlyWPASupplicantExit(t *testing.T) {
+	tmp := t.TempDir()
+	r := newFakeRunner(nil)
+	r.startHook = func(name string, args []string) (func(), func() error, error) {
+		return func() {}, func() error {
+			return fmt.Errorf("exit status 255: Line 1: unknown global field 'ctrl_interface=/run/wat/wpa'")
+		}, nil
+	}
+	ctrl := &funcWPACtrl{fn: func(_ context.Context, cmd string) ([]byte, error) {
+		return nil, fmt.Errorf("wpactrl: send %q: %w", cmd, syscall.ENOENT)
+	}}
+
+	w := NewWifiClient("wlan0", testMAC(), r, newFakeOps(), mustWifiStore(t), testLogger())
+	w.Ctrl = ctrl
+	w.ConfPath = filepath.Join(tmp, "wpa.conf")
+	w.CtrlDir = filepath.Join(tmp, "wpa")
+	w.ScanReadyTimeout = 5 * time.Second
+	w.ScanPollInterval = 200 * time.Millisecond
+
+	start := time.Now()
+	_, err := w.Scan(context.Background())
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "unknown global field") {
+		t.Fatalf("Scan err = %v, want wpa_supplicant exit stderr", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Scan waited %v instead of failing immediately on exit", elapsed)
+	}
+}
+
+func TestTailBufferBoundsOutput(t *testing.T) {
+	b := &tailBuffer{max: 8}
+	_, _ = b.Write([]byte("abcd"))
+	_, _ = b.Write([]byte("efgh"))
+	if got := b.String(); got != "abcdefgh" {
+		t.Fatalf("got %q, want abcdefgh", got)
+	}
+	_, _ = b.Write([]byte("ij"))
+	if got := b.String(); got != "cdefghij" {
+		t.Fatalf("got %q, want cdefghij", got)
+	}
+	_, _ = b.Write([]byte("0123456789"))
+	if got := b.String(); got != "23456789" {
+		t.Fatalf("got %q, want 23456789", got)
+	}
+}
