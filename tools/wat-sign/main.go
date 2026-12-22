@@ -20,10 +20,11 @@ import (
 
 func main() {
 	key := flag.String("key", "", "path of the private key file from wat-keygen (required)")
+	pubkey := flag.String("pubkey", "", "optional public key file (e.g. release/update-pubkey.txt) to verify the signing key matches")
 	in := flag.String("in", "manifest.json", "manifest file to sign")
 	out := flag.String("out", "", "signature file to write (default: <in>.ed25519)")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "usage: wat-sign -key <private-key> -in manifest.json -out manifest.json.ed25519\n\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "usage: wat-sign -key <private-key> [-pubkey release/update-pubkey.txt] -in manifest.json -out manifest.json.ed25519\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -33,13 +34,13 @@ func main() {
 		outPath = *in + ".ed25519"
 	}
 
-	if err := run(*key, *in, outPath); err != nil {
+	if err := run(*key, *pubkey, *in, outPath); err != nil {
 		fmt.Fprintf(os.Stderr, "wat-sign: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(keyPath, inPath, outPath string) error {
+func run(keyPath, pubkeyPath, inPath, outPath string) error {
 	if keyPath == "" {
 		return fmt.Errorf("-key is required")
 	}
@@ -49,17 +50,62 @@ func run(keyPath, inPath, outPath string) error {
 		return err
 	}
 
+	var expectedPub ed25519.PublicKey
+	if pubkeyPath != "" {
+		expectedPub, err = loadPubKey(pubkeyPath)
+		if err != nil {
+			return err
+		}
+		gotPub := priv.Public().(ed25519.PublicKey)
+		if !gotPub.Equal(expectedPub) {
+			return fmt.Errorf("private key %s does not match public key in %s", keyPath, pubkeyPath)
+		}
+	}
+
 	msg, err := os.ReadFile(inPath)
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
 	}
 
 	sig := ed25519.Sign(priv, msg)
+	if expectedPub != nil && !ed25519.Verify(expectedPub, msg, sig) {
+		return fmt.Errorf("signature verification failed against %s", pubkeyPath)
+	}
 	line := base64.StdEncoding.EncodeToString(sig) + "\n"
 	if err := os.WriteFile(outPath, []byte(line), 0o644); err != nil {
 		return fmt.Errorf("write signature: %w", err)
 	}
 	return nil
+}
+
+// loadPubKey reads a release/update-pubkey.txt file: comment lines starting
+// with '#' are skipped, the first remaining non-blank line is the base64 of
+// the 32-byte ed25519 public key.
+func loadPubKey(path string) (ed25519.PublicKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read pubkey: %w", err)
+	}
+	var encoded string
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		encoded = line
+		break
+	}
+	if encoded == "" {
+		return nil, fmt.Errorf("%s: no base64 public key line found", path)
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("%s: decode public key: %w", path, err)
+	}
+	if len(raw) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%s: public key is %d bytes, want %d", path, len(raw), ed25519.PublicKeySize)
+	}
+	return ed25519.PublicKey(raw), nil
 }
 
 // loadKey reads a wat-keygen private key file: comment lines starting with
