@@ -3,6 +3,7 @@ package netmgr
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/emdioh/wa-transcriber/internal/netmgr/dhcpc"
@@ -33,13 +35,17 @@ type WifiClient struct {
 	ConfPath string
 	Log      *slog.Logger
 
-	PollInterval   time.Duration // control socket status polling interval
-	ConnectTimeout time.Duration // time to wait for wpa_state=COMPLETED
-	DHCPTimeout    time.Duration // deadline for one DHCP attempt after COMPLETED
-	RestartDelay   time.Duration // delay before restarting wpa_supplicant
+	PollInterval     time.Duration // control socket status polling interval
+	ConnectTimeout   time.Duration // time to wait for wpa_state=COMPLETED
+	DHCPTimeout      time.Duration // deadline for one DHCP attempt after COMPLETED
+	RestartDelay     time.Duration // delay before restarting wpa_supplicant
+	ScanReadyTimeout time.Duration // wait for on-demand wpa_supplicant control socket
+	ScanWait         time.Duration // wait for async SCAN_RESULTS to populate
+	ScanPollInterval time.Duration // poll interval while waiting for scan readiness/results
 
 	mu       sync.Mutex
 	stopDHCP func()
+	scanMu   sync.Mutex
 }
 
 // NewWifiClient returns a configured WiFi client. If ops is nil,
@@ -135,7 +141,11 @@ func (w *WifiClient) WriteConf() error {
 	if err := os.MkdirAll(w.CtrlDir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(w.ConfPath, []byte(renderWPAConf(w.CtrlDir, w.Store.List())), 0o600)
+	var nets []SavedNetwork
+	if w.Store != nil {
+		nets = w.Store.List()
+	}
+	return os.WriteFile(w.ConfPath, []byte(renderWPAConf(w.CtrlDir, nets)), 0o600)
 }
 
 // Start launches wpa_supplicant. The caller supervises the process (see
@@ -203,17 +213,140 @@ func (w *WifiClient) CurrentSSID(ctx context.Context) string {
 	return ssid
 }
 
+func (w *WifiClient) scanReadyTimeout() time.Duration {
+	if w.ScanReadyTimeout > 0 {
+		return w.ScanReadyTimeout
+	}
+	return 5 * time.Second
+}
+
+func (w *WifiClient) scanWait() time.Duration {
+	if w.ScanWait > 0 {
+		return w.ScanWait
+	}
+	return 4 * time.Second
+}
+
+func (w *WifiClient) scanPollInterval() time.Duration {
+	if w.ScanPollInterval > 0 {
+		return w.ScanPollInterval
+	}
+	return 150 * time.Millisecond
+}
+
+// isWPASocketUnavailable reports whether err indicates wpa_supplicant is not
+// currently listening on its control socket (missing socket or stale/dead
+// socket file left behind by a previous process).
+func isWPASocketUnavailable(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func checkWPAScanReply(out []byte) error {
+	s := strings.TrimSpace(string(out))
+	if s == "" || s == "OK" || s == "FAIL-BUSY" {
+		return nil
+	}
+	if strings.HasPrefix(s, "FAIL") {
+		return fmt.Errorf("wpactrl: SCAN failed: %s", s)
+	}
+	return nil
+}
+
 // Scan asks wpa_supplicant for visible networks and returns them deduped by
-// SSID, keeping the strongest signal.
+// SSID, keeping the strongest signal. If wpa_supplicant is not currently
+// running (for example, no saved networks yet and ethernet is up or the dongle
+// is client-only), Scan starts a temporary wpa_supplicant on demand, runs the
+// scan, and stops it cleanly before returning.
 func (w *WifiClient) Scan(ctx context.Context) ([]Network, error) {
-	if _, err := w.ctrl().Command(ctx, "SCAN"); err != nil {
+	w.scanMu.Lock()
+	defer w.scanMu.Unlock()
+
+	out, err := w.ctrl().Command(ctx, "SCAN")
+	if err != nil {
+		if !isWPASocketUnavailable(err) || w.Runner == nil {
+			return nil, err
+		}
+		return w.scanOnDemand(ctx)
+	}
+	if err := checkWPAScanReply(out); err != nil {
 		return nil, err
 	}
-	out, err := w.ctrl().Command(ctx, "SCAN_RESULTS")
+	return w.readScanResults(ctx)
+}
+
+func (w *WifiClient) scanOnDemand(ctx context.Context) ([]Network, error) {
+	if err := w.WriteConf(); err != nil {
+		return nil, fmt.Errorf("wifi: write wpa.conf for scan: %w", err)
+	}
+	// Remove any stale socket file left by an earlier crashed wpa_supplicant.
+	if w.CtrlDir != "" && w.IfName != "" {
+		_ = os.Remove(filepath.Join(w.CtrlDir, w.IfName))
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop, wait, err := w.Start(scanCtx)
+	if err != nil {
+		return nil, fmt.Errorf("wifi: start wpa_supplicant for scan: %w", err)
+	}
+	defer func() {
+		stop()
+		cancel()
+		if wait != nil {
+			_ = wait()
+		}
+	}()
+
+	readyDeadline := time.Now().Add(w.scanReadyTimeout())
+	var lastErr error
+	ready := false
+	for {
+		if _, err := w.ctrl().Command(ctx, "PING"); err == nil {
+			ready = true
+			break
+		} else {
+			lastErr = err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !time.Now().Before(readyDeadline) {
+			break
+		}
+		if !sleepCtx(ctx, w.scanPollInterval()) {
+			return nil, ctx.Err()
+		}
+	}
+	if !ready {
+		return nil, fmt.Errorf("wifi: wpa_supplicant control socket not ready: %w", lastErr)
+	}
+
+	out, err := w.ctrl().Command(ctx, "SCAN")
 	if err != nil {
 		return nil, err
 	}
-	return parseScanResults(out), nil
+	if err := checkWPAScanReply(out); err != nil {
+		return nil, err
+	}
+	return w.readScanResults(ctx)
+}
+
+func (w *WifiClient) readScanResults(ctx context.Context) ([]Network, error) {
+	deadline := time.Now().Add(w.scanWait())
+	for {
+		out, err := w.ctrl().Command(ctx, "SCAN_RESULTS")
+		if err != nil {
+			return nil, err
+		}
+		nets := parseScanResults(out)
+		if len(nets) > 0 || !time.Now().Before(deadline) {
+			return nets, nil
+		}
+		if !sleepCtx(ctx, w.scanPollInterval()) {
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // renderWPAConf builds the config text for the given saved networks.

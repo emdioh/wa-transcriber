@@ -619,3 +619,24 @@ func TestManagedMDNSHostnamePeersAndWithHTTPPort(t *testing.T) {
 		t.Fatalf("Status().Peers[0] = %+v", st.Peers[0])
 	}
 }
+
+func TestManagedScanRefusesWhileAPActive(t *testing.T) {
+	run := newFakeRunner(nil)
+	m := newManaged(mustWifiStore(t), func() []status.Addr { return nil }, func() bool { return false }, testLogger())
+	m.base = testSysfs(t)
+	m.run = run
+	m.ops = newFakeOps()
+	if err := m.discover(); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range m.wifis {
+		u.state = stateAP
+	}
+	_, err := m.Scan(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "setup AP") {
+		t.Fatalf("Scan in AP mode err = %v, want setup AP refusal", err)
+	}
+	if len(run.snapshot()) != 0 {
+		t.Fatalf("Scan in AP mode spawned commands: %v", run.snapshot())
+	}
+}

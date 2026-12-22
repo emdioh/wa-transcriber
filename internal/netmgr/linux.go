@@ -566,13 +566,18 @@ func (m *managed) InAPMode() bool {
 func (m *managed) Scan(ctx context.Context) ([]Network, error) {
 	m.mu.Lock()
 	var u *wifiUnit
+	var state wifiState
 	for _, w := range m.wifis {
 		u = w
+		state = w.state
 		break
 	}
 	m.mu.Unlock()
 	if u == nil {
 		return nil, fmt.Errorf("no WiFi interface")
+	}
+	if state == stateAP {
+		return nil, fmt.Errorf("cannot scan while setup AP is active; enter the SSID manually or change the setup AP policy")
 	}
 	nets, err := u.client.Scan(ctx)
 	if err != nil {
