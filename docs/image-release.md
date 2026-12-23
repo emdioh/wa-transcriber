@@ -6,8 +6,11 @@ the OS images for the **BeagleBone Black**, the **Cubieboard 1**, the
 `docs/ARCHITECTURE.md` §11 explains the mechanisms (D17 binary updates, D18 two
 root slots, M11 install); this file is the procedure, in the order that works.
 
-The Makefile has `make sign-manifest` for the binary-only case; everything else
-here was learned the hard way and is not in one command.
+The Makefile has `make release-images KEY=$HOME/wat-update.key` to build all
+board images, stage their 160 MB `rootfs.ext4` slot images, generate and sign
+`manifest.json`, and publish the GitHub release in one command (add
+`VERSION=vX.Y.Z`, `MIN_FROM=vX.Y.Z`, or `BOARDS="cubie rpi1"` as needed).
+The manual procedure below explains each step under the hood.
 
 ## What the device does with what you publish
 
@@ -107,10 +110,12 @@ mkdir -p /tmp/rel/dist /tmp/rel/images
 gh release download v0.2.0 --repo emdioh/wa-transcriber \
     --pattern 'wa-transcriber-linux-*' --dir /tmp/rel/dist --clobber
 
-cp os/_output/bbb/images/sdcard.img   /tmp/rel/images/beagle.img
-cp os/_output/cubie/images/sdcard.img /tmp/rel/images/cubie.img
-cp os/_output/rpi1/images/sdcard.img  /tmp/rel/images/rpi1.img
-cp os/_output/rpi2/images/sdcard.img  /tmp/rel/images/rpi2.img
+# The A/B image updater writes each asset directly into the 160 MB inactive
+# root partition (p2/p3), so stage rootfs.ext4 — NOT the 369 MB sdcard.img.
+cp os/_output/bbb/images/rootfs.ext4   /tmp/rel/images/beagle.img
+cp os/_output/cubie/images/rootfs.ext4 /tmp/rel/images/cubie.img
+cp os/_output/rpi1/images/rootfs.ext4  /tmp/rel/images/rpi1.img
+cp os/_output/rpi2/images/rootfs.ext4  /tmp/rel/images/rpi2.img
 ```
 
 ## 4. Generate the manifest with the images block
@@ -224,7 +229,7 @@ for name, e in {**m.get('assets', {}), **m.get('images', {})}.items():
 EOF
 ```
 
-`images.<board>.sha256` must equal `sha256sum os/_output/<board>/images/sdcard.img`.
+`images.<board>.sha256` must equal `sha256sum os/_output/<board>/images/rootfs.ext4`.
 
 ## Rules that bite
 

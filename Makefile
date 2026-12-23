@@ -14,7 +14,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILDTIME) \
 GOBUILD := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 PKG := ./cmd/wa-transcriber
 
-.PHONY: build build-arm6 build-arm7 build-arm64 build-amd64 dist test vet docker sign-manifest release serialrun
+.PHONY: build build-arm6 build-arm7 build-arm64 build-amd64 dist test vet docker sign-manifest release release-images serialrun
 
 build:
 	$(GOBUILD) -o wa-transcriber $(PKG)
@@ -94,3 +94,15 @@ sign-manifest:
 RELEASE_VERSION := $(if $(filter command line environment,$(origin VERSION)),$(VERSION),)
 release:
 	@sh tools/release-binary.sh "$(KEY)" "$(RELEASE_VERSION)" "$(MIN_FROM)" "$(IMAGES)"
+
+# Build board OS images (default: bbb cubie rpi1 rpi2), stage each 160 MB
+# rootfs.ext4 slot image, and publish a full signed release (binaries + images
+# + manifest.json + manifest.json.ed25519) in one command:
+#
+#   make release-images KEY=$HOME/wat-update.key
+#   make release-images VERSION=v0.3.3 KEY=$HOME/wat-update.key
+#   make release-images KEY=$HOME/wat-update.key BOARDS="cubie rpi1"
+#   make release-images VERSION=v0.4.0 KEY=$HOME/wat-update.key MIN_FROM=v0.3.0
+BOARDS ?= bbb cubie rpi1 rpi2
+release-images:
+	@sh tools/release-images.sh "$(KEY)" "$(RELEASE_VERSION)" "$(MIN_FROM)" "$(BOARDS)"
