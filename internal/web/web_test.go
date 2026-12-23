@@ -137,8 +137,8 @@ func TestEverythingLeadsToSetupFirst(t *testing.T) {
 			t.Errorf("%s -> %s, want /setup", p, path)
 		}
 	}
-	_, _, body := h.post(h.c, "/setup", url.Values{"password": {"short"}, "confirm": {"short"}})
-	if !strings.Contains(body, "at least 8") {
+	_, _, body := h.post(h.c, "/setup", url.Values{"password": {"abc"}, "confirm": {"abc"}})
+	if !strings.Contains(body, "at least 4") {
 		t.Fatal("short password accepted")
 	}
 	h.setup()

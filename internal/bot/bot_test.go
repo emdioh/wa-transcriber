@@ -286,12 +286,16 @@ func TestPasswordSetAndCommandDeleted(t *testing.T) {
 
 func TestPasswordTooShortRejectedAndDeleted(t *testing.T) {
 	e := newEnv(t)
-	e.send(e.msg(me, true, "!password short"))
+	e.send(e.msg(me, true, "!password abc"))
 	if e.bot.Config.Get().Web.PasswordHash != "" {
 		t.Fatal("short password accepted")
 	}
 	if len(e.wa.deleted) != 1 {
 		t.Fatal("rejected password still visible in the chat")
+	}
+	e.send(e.msg(me, true, "!password 1234"))
+	if bcrypt.CompareHashAndPassword([]byte(e.bot.Config.Get().Web.PasswordHash), []byte("1234")) != nil {
+		t.Fatal("4-char password rejected")
 	}
 }
 

@@ -47,7 +47,7 @@ const (
 	flashCookie   = "wat_flash"
 	sessionTTL    = 30 * 24 * time.Hour
 	// MinPasswordLen matches the !password command.
-	MinPasswordLen = 8
+	MinPasswordLen = 4
 )
 
 // loginFailDelay slows down password guessing (logins are serialised).
