@@ -5,7 +5,8 @@ companion device ("linked device"), transcribes voice notes with a cloud
 speech-to-text provider, optionally translates them, and posts the result as
 a quoted reply from the owner's own account. It is controlled with a few
 `!commands` and a small web UI, and is meant to run headless on a minimal
-Linux image (Raspberry Pi 2, BeagleBone Black) or in a Docker container.
+Linux image (Raspberry Pi 1/Zero, Raspberry Pi 2/3, BeagleBone Black,
+Cubieboard 1) or in a Docker container.
 
 Companion documents: [STATUS.md](STATUS.md) (what is done and verified),
 [PLAN.md](PLAN.md) (remaining milestones, step by step).
@@ -45,13 +46,13 @@ v1, several WhatsApp accounts per device, Internet exposure of the UI.
 | D9 | **Config = one JSON file with atomic writes** (temp + fsync + rename + dir fsync) | SQLite table, several files | Tiny, human-readable, survives power cuts. |
 | D10 | **Env vars override config, never persisted** (`WAT_*`) | Env only, config only | Docker-friendly bootstrap while the UI stays the normal way; overridden fields are read-only in the UI. |
 | D11 | **Process re-executes itself** for `!reset` / unlink | Exit and rely on a supervisor | Works identically on the image, in Docker and on a dev machine. |
-| D12 | **Network management inside the binary** (driving `wpa_supplicant`, `hostapd`, `dnsmasq`, `udhcpc`), **mDNS implemented in Go** | NetworkManager, iwd, avahi | NetworkManager is too heavy; iwd less portable; avahi is another daemon. In-binary mDNS also works in Docker with host networking. (Planned, milestone 5.) |
-| D13 | **Buildroot** images with read-only root and a `/data` partition | Raspberry Pi OS, Alpine diskless | Smallest image, fastest boot, power-cut safe, one config per board with shared userspace. (Planned, milestone 6.) |
+| D12 | **Network management inside the binary** (driving `wpa_supplicant` + `hostapd` alongside pure-Go `apsrv` DHCP/DNS and `dhcpc` — no `dnsmasq` or `udhcpc`), **mDNS implemented in Go** | NetworkManager, iwd, avahi, dnsmasq, udhcpc | NetworkManager is too heavy; iwd less portable; avahi is another daemon; pure-Go DHCP/DNS and netlink keep the rootfs barebones. In-binary mDNS also works in Docker with host networking. |
+| D13 | **Buildroot** barebones images for all 4 boards (Raspberry Pi 1/Zero, Raspberry Pi 2/3, BeagleBone Black, Cubieboard 1) with read-only root and a `/data` partition | Raspberry Pi OS, Alpine diskless | Smallest image, fastest boot, power-cut safe, one defconfig per board with shared barebones userspace (D19). |
 | D14 | **Multi-transcriber coordination through invisible protocol fields** (empty reaction with `groupingKey="wat/claim/1"` as claim, `ContextInfo.conversionSource="wat/1"` tag in the reply) | Visible bot messages, profile "About" text, push name | End-to-end encryption means the server cannot strip extra fields; official clients ignore them. Verified in M2 (2026-12-22, [M2-results.md](experiments/M2-results.md)): 20/20 delivery, p95 950 ms, zero notifications or visible artifacts. |
 | D15 | **Plain HTTP** for the UI | Self-signed TLS | The device has no domain for a real certificate; self-signed TLS trains users to click through warnings. Acceptable on a home LAN / WPA2 setup AP; the UI must not be exposed to the Internet. |
-| D16 | **A carrier loss never touches the interface address**, and neither does a DHCP rebind: the rootfs overlay ships its own idempotent udhcpc script, and flushing is an explicit `Ethernet.Flush` teardown | Flush on carrier down (M5 as first designed); keep the stock script and pass `udhcpc -R` | Flushing the address on a carrier blip kills the WhatsApp websocket, in-flight uploads and mDNS sockets — and the boards flap right after boot (wat-f2z.9). The destructiveness is in the *script*, not in a client flag: busybox `udhcpc` runs it with `deconfig` before every attempt, and Buildroot's version does `ifconfig $interface 0.0.0.0` there and `ifconfig $interface $ip …` on `bound` — both drop the address. `-R` is worse, not better: it means "release IP on exit", so it runs `deconfig` again on the way out. Our script no-ops on `deconfig` and uses `ip addr replace` (a netlink no-op for an identical address) on `bound`/`renew`; the overlay is rsynced after packages, so it replaces the stock file. |
+| D16 | **A carrier loss never touches the interface address**, and neither does a DHCP rebind: enforced in pure-Go `internal/netmgr/dhcpc` + `netops.AddrReplacePrimary` (replacing the removed BusyBox `udhcpc`/`default.script`), and flushing is an explicit `Ethernet.Flush` teardown | Flush on carrier down (M5 as first designed); BusyBox `udhcpc` + `default.script` | Flushing the address on a carrier blip kills the WhatsApp websocket, in-flight uploads and mDNS sockets — and the boards flap right after boot (wat-f2z.9). `dhcpc` does not drop the address before renewing and applies leases via `netops.AddrReplacePrimary` (`RTM_NEWADDR` with `NLM_F_REPLACE`, a no-op when the lease is unchanged; stale addresses are removed only when the IP actually changes). |
 | D17 | **Binary updates from GitHub releases, executed from `/data/bin` with three slots (active / previous / pending) and the read-only factory binary as the bootstrap** | Remounting the rootfs rw and overwriting `/usr/bin/wa-transcriber`; full A/B image updates (RAUC, swupdate); a Docker self-update | A running executable cannot be replaced anyway, and the rootfs is read-only by design (D13). Keeping the runtime binary on `/data` makes an update one file write plus one `exec`: no partition, bootloader or image work, and the factory binary on the read-only root can never be damaged by a failed update. Three slots (current, previous, next) is the most a small card needs for rollback; a try counter in `state.json` turns a crash loop into an automatic rollback. Docker is out on purpose: the scratch image has nothing to exec from a volume. Full-image updates wait for a second root slot. |
-| D18 | **Image updates write the inactive of two root slots; the boot partition (FAT) holds the slot choice and the boot counter; `/data` is never touched** | RAUC/SWUpdate bundles + U-Boot bootchooser; overwriting the single root in place | Two root partitions are the minimum honest A/B: a slot being written is never the one running, and `/data` (session, settings) does not move, so an image update cannot cost a re-pairing. The choice must sit where the bootloader can read *and write* it, which on these boards is the FAT boot partition, not ext4 `/data`. RAUC would work but brings a daemon, a D-Bus and a bundle format for one device class; the health gate we already have (M9) is the same idea in 20 lines. Cost: one reflash, because the partition table changes. |
+| D18 | **Image updates write the inactive of two root slots; the boot partition (FAT) holds the slot choice and a userspace try counter in `/data` flips the boot file back; `/data` is never touched** | RAUC/SWUpdate bundles + U-Boot bootchooser; overwriting the single root in place | Two root partitions are the minimum honest A/B: a slot being written is never the one running, and `/data` (session, settings) does not move, so an image update cannot cost a re-pairing. The slot choice sits in the FAT boot partition (`extlinux.conf` or `cmdline.txt`), and a userspace try counter in `/data` flips the boot file back after three unconfirmed starts (the separate U-Boot `bootcount` step `wat-kfd.6` was dropped). RAUC would work but brings a daemon, a D-Bus and a bundle format for one device class; the health gate we already have (M9) is the same idea in 20 lines. |
 | D19 | **Barebones appliance: the binary is PID 1 and the only init** on all 4 boards (`init=/usr/bin/wa-transcriber`, `BR2_INIT_NONE=y`, `BR2_SYSTEM_BIN_SH_NONE=y`, BusyBox disabled). There is no `/bin/sh`, `/etc/inittab`, `/etc/init.d/*`, `getty`, `kmod`, `mdev`, `util-linux`, `dnsmasq`, `iw`, or `wpa_cli`. All WiFi and watchdog drivers are compiled built-in (`=y`) with `CONFIG_FW_LOADER=y`. The rootfs contains only `/usr/bin/wa-transcriber`, `e2fsprogs`, `wpa_supplicant`, `hostapd`, WiFi firmware/regdb, and CA certificates. An opt-in pure-Go diagnostic console replaces `getty` with read-only commands (`help`, `uptime`, `mem`, `mounts`, `ip`, `ps`) plus `reboot` | busybox init + `S00boot`/`S01data`/`rcS` scripts; a real unikernel (TamaGo/Unikraft); a hand-written init in C | Delivers what a unikernel buys — one PID 1 process, minimal attack surface with no shell or package bloat, fast boot, pure-Go MBR/mount/DHCP/DNS/SNTP/console paths — while keeping Linux's hardware drivers and `wpa_supplicant`/`hostapd` for WiFi. Fatal errors log to `/dev/kmsg` and reboot via `boot.Crash` (`internal/proc` owns every `Wait` and reaps orphans). |
 
 
@@ -59,15 +60,24 @@ v1, several WhatsApp accounts per device, Internet exposure of the UI.
 
 ```
 wa-transcriber (one process, cmd/wa-transcriber)
-├── internal/wa          whatsmeow client: pairing, events → bot.Message, sending
-├── internal/bot         freshness/dedup filter, !commands, voice-note dispatch
-├── internal/transcribe  provider clients, language detection, translation, queue
-├── internal/web         HTTP UI, sessions, pages, QR rendering
-├── internal/config      config.json (atomic writes, deep-copy reads)
-├── internal/status      runtime state (connected, last message, pairing code)
-├── internal/logbuf      RAM ring buffer for logs (tee to stderr)
-├── internal/coord       (milestone 3b) multi-transcriber coordination
-└── internal/netmgr      (milestone 5) ethernet / WiFi / setup AP / mDNS
+├── internal/wa           whatsmeow client: pairing, events → bot.Message, sending
+├── internal/bot          freshness/dedup filter, !commands, voice-note dispatch, chats & transcripts
+├── internal/transcribe   provider clients, language detection, translation, queue
+├── internal/web          HTTP UI, sessions, pages, QR rendering, captive portal
+├── internal/config       config.json (atomic writes, deep-copy reads)
+├── internal/status       runtime state (connected, last message, pairing code)
+├── internal/logbuf       RAM ring buffer for logs (tee to stderr)
+├── internal/coord        multi-transcriber coordination (claims, tags, watchdog)
+├── internal/netmgr       ethernet / WiFi / setup AP / mDNS / DHCP / netops
+├── internal/sntp         pure-Go SNTP client for clock sync on barebones images
+├── internal/boot         PID 1 init setup: mounts, /data, migration, LEDs, USB reprobe, console, HDMI
+├── internal/part         pure-Go MBR writer and BLKPG/BLKRRPART partition ioctls
+├── internal/proc         child process tracking and orphan reaper for PID 1
+├── internal/watchdog     hardware watchdog keeper (/dev/watchdog)
+├── internal/backup       signed/manifested tar.gz backup & atomic restore of /data
+├── internal/update       M9 three-slot binary updates from GitHub releases (D17)
+├── internal/imageupdate  M10 A/B root-slot OS image updates (D18)
+└── internal/flash        M11 SD-to-eMMC installer (BeagleBone Black)
 ```
 
 Dependency direction: `main` wires everything; `bot` depends only on
@@ -97,29 +107,58 @@ whatsmeow event (*events.Message)
                          alternate chat address (phone number ↔ LID)
   → go bot.Handle()      (own goroutine: never block whatsmeow)
       status.MessageSeen
+      record active chat into chats.json (wat-34s; skipped for coord/edits/commands)
       drop edits, messages older than 10 min or than start − 60 s, duplicates
-      voice → effective setting on? → transcribe.Service.Transcribe
+      voice → effective setting on? → resolve delivery mode (chat | self | local, wat-wnp)
+              → (if delivery == chat) coord.Acquire
+              → transcribe.Service.Transcribe
                  queue slot (1 running, ≤ 8 waiting) → download (≤ 15 MB)
                  → provider call(s) → language check / translation → text
-             → wa.Reply(quote the voice note, "🎤 " + text)
+              → record into transcripts.json (wat-wnp) and deliver:
+                 chat  → wa.Reply in the source chat ("🎤 " + text, tagged wat/1)
+                 self  → send to the owner's self-chat with source chat/sender header
+                 local → web UI Recent transcriptions card only (no WhatsApp message)
       own text starting with "!" → command handler
+      own bare "1".."10" in self-chat with active !tchats snapshot → toggle chat (wat-8n1)
 ```
+
+Global and per-chat **delivery modes** (`chat`, `self`, `local`; `wat-wnp`)
+control where transcripts are sent: `chat` (default) quotes the voice note in
+the original chat, `self` sends the transcript privately to the owner's
+self-chat, and `local` keeps it only in `transcripts.json` for the web UI.
+Every completed transcription is also appended to `transcripts.json` (bounded
+history shown on `/transcription`). Active chats are recorded in `chats.json`
+(`wat-34s`) so `!tchats` and the web UI can display friendly chat names and
+recent chats without a full WhatsApp history sync.
 
 ### Commands
 
 | Command | Where | Effect |
 |---|---|---|
-| `!t` (as a reply to a voice note) | any chat | transcribe that note |
-| `!transcription` | any chat | show global / chat / effective state |
-| `!transcription on\|off` | any chat | per-chat override |
-| `!transcription global on\|off` | any chat | global default |
+| `!t` / `!transcribe` / `!transcription` (as a reply to a voice note) | any chat | transcribe that note on demand (bypasses auto-setting and coordination) |
+| `!t` / `!transcribe` / `!transcription` | any chat | show global / chat / effective state (and delivery mode) |
+| `!t` / `!transcribe` / `!transcription on\|off\|default\|reset` | any chat | set or clear per-chat override |
+| `!t` / `!transcribe` / `!transcription global on\|off` | any chat | set global default |
+| `!tchats [N [on\|off\|default\|reset]]` | self chat only | list up to 10 recent chats with a 5-minute numbered snapshot; pass `N` (or reply with a bare `1..10`, `wat-8n1`) to toggle or set a chat's override |
 | `!status` | self chat only | status, incl. web UI URLs `http://ip:port/` |
-| `!password [new]` | self chat only | set the UI password (random if omitted); a typed password's message is deleted for everyone |
-| `!reset` then `!reset confirm` (60 s) | self chat only | unlink, erase settings/password (and WiFi networks once milestone 5 lands), restart |
+| `!password [new]` | self chat only | set the UI password (min 4 characters, matching `web.MinPasswordLen`; random if omitted); a typed password's message is deleted for everyone |
+| `!reset` then `!reset confirm` (60 s) | self chat only | unlink, erase `config.json`, `chats.json`, `transcripts.json`, and `wifi.json`, restart |
 | `!help` | self chat only | list commands |
+| `!probe` (as a reply to a voice note, only with `WAT_EXPERIMENTS=1`) | any chat | M2 coordination probe |
 
-Unknown `!words` are ignored silently (people type `!` for other reasons).
-Bot replies never start with `!`, so the bot cannot trigger itself.
+Command matching and scoping (`wat-op7`, `wat-3eo`):
+
+- **Unambiguous prefix matching**: any unique prefix of a command name or alias
+  dispatches it (exact match always wins over prefixes); an ambiguous prefix
+  replies with the matching candidate names.
+- **Self-chat scoping**: only `!t` / `!transcribe` / `!transcription` (and
+  `!probe` when enabled) work outside the self-chat. All other commands are
+  available only in the self-chat ("Message yourself" or a single-member
+  group); typing a self-chat command in a shared chat is ignored silently.
+- **Unknown `!commands`**: in the self-chat, an unrecognised `!word` replies
+  with `!help`; outside the self-chat it is ignored silently so normal chat
+  messages starting with `!` never trigger bot noise.
+- Bot replies never start with `!`, so the bot cannot trigger itself.
 
 ### Per-chat settings and LID
 
@@ -153,17 +192,35 @@ groups keys of the same chat into one row (`wa.CanonicalChat`).
 
 ## 5. Web UI
 
-- Routes: `/` status, `/whatsapp` pairing/unlink, `/transcription`
-  settings + per-chat overrides, `/network`, `/logs` (+ `/logs.txt`),
-  `/system` (password, factory reset), `/setup`, `/login`, `/logout`,
-  `/api/status` (JSON polled by the pairing page), `/whatsapp/qr.svg`.
+- Routes:
+  - public / setup / auth: `/healthz`, `/setup`, `/restore` (unauthenticated
+    backup restore while no password is set), `/login`, `/logout`,
+    `POST /reset` (unauthenticated reset when unpaired);
+  - status & pairing: `/` status (incl. discovered LAN peers), `/api/status`
+    (JSON polled by the pairing page), `/whatsapp` pairing/unlink
+    (`/whatsapp/qr.svg`, `/whatsapp/qr`, `/whatsapp/phone`, `/whatsapp/unlink`);
+  - transcription: `/transcription` settings + delivery modes (`chat`, `self`,
+    `local`) + overridden chats & up to 10 recent default chats (`chats.json`)
+    + Recent transcriptions card (`transcripts.json`), `POST /transcription/chat`,
+    `POST /transcription/recent/clear`;
+  - network: `/network` (interfaces, WiFi scan/saved networks, AP policy,
+    discovered LAN peers, public URL when unmanaged),
+    `POST /network/{scan,connect,forget,policy,public-url}`;
+  - logs: `/logs`, `/logs.txt`, `/logs/live`, `POST /logs/level`;
+  - system: `/system`, `POST /system/{password,language,reset}`, backup &
+    restore (`GET /system/backup`, `POST /system/restore`), binary updates
+    (`POST /system/update/{check,install,rollback,settings}`), image updates
+    (`POST /system/image/{check,install,rollback}`), and eMMC flash install
+    (`POST /system/flash/install`).
 - Listens on `-listen` / `WAT_LISTEN` (default `:80`, empty disables). A
   failure to bind is logged and does not stop transcription.
 - Pairing: QR rendered server-side as SVG (rotates every ~20 s; the page
   polls `/api/status` and reloads on change) or "link with phone number"
   (8-character code, `whatsmeow.PairPhone`). Pairing attempts repeat forever.
 - Security model:
-  - first visit: every page leads to `/setup` until a password exists;
+  - first visit: every page leads to `/setup` until a password exists (or a
+    backup is restored via `POST /restore`); `MinPasswordLen = 4` (matching
+    `!password`);
   - bcrypt hash in `config.json`; sessions are random 256-bit tokens in an
     HttpOnly + SameSite=Strict cookie, 30 days, kept in memory and bound to
     the password hash (any change, including `!password`, logs everybody
@@ -218,16 +275,18 @@ and kept 10 minutes:
 6. Standing down arms a watchdog of `45 s + note length`: if no tagged
    transcription appears, this instance takes over (claim, no delay).
 
-`!t` bypasses the coordinator: the owner asked explicitly.
+`!t` bypasses the coordinator: the owner asked explicitly. Coordination is
+also bypassed whenever the chat's effective delivery mode is `self` or `local`
+(`wat-wnp`), because private/local transcripts never post to the shared chat.
 
-**Modes**: claim mode is the default after M2 proved V1 claims invisible and
-20/20 reliable ([M2-results.md](experiments/M2-results.md)). Pass
+**Modes**: claim mode is ON by default (`-coord-claims=true`) after M2 proved
+V1 claims invisible and 20/20 reliable ([M2-results.md](experiments/M2-results.md)). Pass
 `-coord-claims=false` (or `WAT_COORD_CLAIMS=0`) to fall back to observe-only
 mode, which skips notes that already carry a tagged transcription without
 sending claims. `!status` shows
 `coordination: claim|observe-only, claims N, stood down N, took over N`.
 
-## 7. Networking (milestone 5)
+## 7. Networking
 
 `-network none|managed` (env `WAT_NETWORK`). Mode `none` is the default and
 reports addresses only (Docker, dev machines). Mode `managed` runs as root and
@@ -235,20 +294,26 @@ drives everything itself.
 
 Package layout (`internal/netmgr`):
 
-| File | Role |
+| File / Package | Role |
 |---|---|
 | `netmgr.go` | `Manager` interface, `Status`, kinds/states, mode selection |
 | `none.go` | mode none: groups `status.Addresses()` by interface |
 | `sysfs.go` | interface discovery from `/sys/class/net` (`FS` seam) |
-| `run.go` | `Runner`: `Run` and `Start` for external commands |
-| `ether.go` | ethernet: carrier, DHCP, link-local fallback |
-| `store.go` | `/data/wifi.json` with PBKDF2-SHA1 PSKs, atomic writes |
-| `wifi.go` | wpa_supplicant config, supervision, status/scan parsing |
-| `ap.go` | hostapd + dnsmasq setup AP, setup key from `wat.txt` |
+| `run.go` | `Runner`: `Run` and `Start` for external commands (2 KiB stderr tail in `execRunner.Start`, `wat-avv`) |
+| `netops/` | pure-Go netlink/ioctl link & address ops (`AddrReplacePrimary`, nl80211 AP capability probe, `ReloadRegDB`, ARP probe) |
+| `dhcpc/` | pure-Go DHCPv4 client + link-local fallback (no `udhcpc`/`arping`) |
+| `apsrv/` | pure-Go setup-AP DHCPv4 (incl. option 114) + wildcard DNS server (no `dnsmasq`) |
+| `ether.go` | ethernet: carrier, DHCP (`dhcpc`), link-local fallback |
+| `store.go` | `/data/wifi.json` with PBKDF2-SHA1 PSKs (and open networks) + persisted `ap_policy`, atomic writes |
+| `wpactrl.go` | pure-Go `wpa_supplicant` Unix control-socket client (no `wpa_cli`) |
+| `wifi.go` | `wpa_supplicant` config, supervision, status/scan parsing, on-demand temporary `wpa_supplicant` for `Scan` (`wat-kz8`) |
+| `provision.go` | idempotent first-boot WiFi import from `/boot/wat.txt` |
+| `ap.go` | `hostapd` + pure-Go `apsrv` setup AP, setup key from `wat.txt`, nl80211 station count |
 | `policy.go` | `next(state, inputs)` pure state machine |
 | `linux.go` | managed mode: discovery, loop, `Manager` methods |
-| `clock.go` | wait for a sane clock before WhatsApp connects |
-| `mdns/` | in-binary responder for `wa.local` |
+| `netwait.go` | `WaitNetwork` readiness gate (routable IPv4 + usable DNS resolver) before WhatsApp connects |
+| `clock.go` | wait for a sane clock (`internal/sntp` + `adjtimex`) before WhatsApp connects |
+| `mdns/` | in-binary mDNS responder (`mdns.go`, `serve.go`) + DNS-SD peer browser (`peer.go`, `wat-0sa`) |
 
 Behaviour:
 
@@ -256,67 +321,93 @@ Behaviour:
   even when `/sys/class/net/<if>/carrier` reads 0, because an interface
   nobody has lifted reports no carrier and no later down→up transition
   would ever be seen (this is why the BeagleBone Black got no DHCP lease).
-  Up means `ip link set <if> up` then `udhcpc -n` for 15 s; no lease → an
-  IPv4 link-local address that passed 2 ARP probes (`arping -D`), retried
-  from a MAC hash on collision; DHCP is retried every 60 s and the
-  link-local address is dropped on success. Carrier **down** keeps the
-  address and only stops DHCP (wat-f2z.9): flushing it killed every
-  established TCP socket on a carrier blip, and the boot log has one right
-  after boot. The link is not taken down either (`LinkDownOnCarrierLoss` is
-  off by default) so routing keeps working. The next carrier-up runs the same
-  DHCP command, but the image ships its own `udhcpc` script through the
-  rootfs overlay (`os/board/common/rootfs-overlay/usr/share/udhcpc/
-  default.script`, verified to win over the package's copy): it does nothing
-  on `deconfig` and uses `ip addr replace` on `bound`, so an unchanged lease
-  is a netlink no-op and only a changed one replaces the address. The stock
-  script does `ifconfig $interface 0.0.0.0` on `deconfig` and `ifconfig
-  $interface $ip` on `bound` — a `deladdr` + `addaddr` that drops established
-  connections even for the same address. It does not tag resolv.conf entries
-  per interface any more, which is fine while one uplink is active at a time.
-  `Ethernet.Flush` is the explicit teardown (leaving managed mode, handing the
-  interface to another owner).
+  Up brings the link up via pure-Go `netops` and runs `dhcpc` for 15 s (no
+  `ip`, `udhcpc`, or `arping` binaries); no lease → an IPv4 link-local address
+  from a MAC hash verified with pure-Go ARP probes (`netops`), retried on
+  collision; DHCP is retried every 60 s and the link-local address is dropped
+  on success. Leases are applied with `netops.AddrReplacePrimary` (a netlink
+  no-op when the address is unchanged; stale addresses are removed only when
+  the IP actually moves). Carrier **down** keeps the address and only stops
+  DHCP (D16, `wat-f2z.9`): flushing it killed every established TCP socket on
+  a carrier blip, and `LinkDownOnCarrierLoss` stays off by default so routing
+  keeps working. `Ethernet.Flush` is the explicit teardown (leaving managed
+  mode, handing the interface to another owner).
 - **WiFi**: config in `/run/wat/wpa.conf`, SSIDs written as hex so no
-  quoting bug is possible; `wpa_supplicant` is supervised and restarted when
-  it dies; connect = poll `wpa_cli status` for `COMPLETED` (45 s) then DHCP.
+  quoting bug is possible; supports both WPA-PSK (PBKDF2-SHA1 derived) and
+  open networks (`key_mgmt=NONE`). `wpa_supplicant` is supervised and
+  restarted when it dies, with a 2 KiB stderr tail captured in
+  `execRunner.Start` (`wat-avv`) so early crashes show up in logs. Status and
+  scans talk directly to the `wpa_supplicant` Unix control socket in pure Go
+  (`wpactrl.go`, which requires `BR2_PACKAGE_WPA_SUPPLICANT_CTRL_IFACE=y` in
+  Buildroot — no `wpa_cli`). When no client `wpa_supplicant` is running (e.g.
+  idle/client-only adapter), `Scan` spawns a temporary `wpa_supplicant` on
+  demand, collects `SCAN_RESULTS`, and tears it down (`wat-kz8`). AP-mode
+  capability is probed directly over `nl80211` (no `iw`), and the user's
+  `ap_policy` (`auto|always|never`) is persisted in `wifi.json`. Connect polls
+  `STATUS` for `COMPLETED` (45 s) then runs `dhcpc`.
 - **Setup AP**: `WA-Setup-XXXX` (WPA2, key from `setup_ap_key=` in the boot
-  partition's `wat.txt`, fallback `wa-setup-<6 mac hex>`), `192.168.4.1/24`,
-  dnsmasq answers every name with the device address and hands out DHCP
-  option 114. No routing to the LAN.
+  partition's `wat.txt`, fallback `wa-setup-<6 mac hex>`), `192.168.4.1/24`;
+  `hostapd` handles the radio while pure-Go `apsrv` (no `dnsmasq`) answers
+  every DNS name with the device address and hands out DHCP leases with option
+  114 (captive portal URL). No routing to the LAN.
 - **Captive portal**: while the AP runs, the OS connectivity-check paths
   (`/generate_204`, `/hotspot-detect.html`, …) and requests for a foreign
   `Host` answer `302 → http://192.168.4.1/`.
 - **Policy** (`next`): states `off → connecting → connected | ap`. With
-  `auto`, the AP runs while unpaired or while nothing else works; a failed
-  client connect goes to the AP (unpaired / no ethernet) or back to `off`
-  with a 5 min retry; an idle AP with saved networks goes back to client mode
-  after 5 min when one of them is visible. `always`/`never` override.
-- **mDNS**: answers `A` for `wa.local` on every interface with that
-  interface's IPv4 (TTL 120, cache-flush), to multicast queries and to the
-  unicast queries of RFC 6762 section 6.7; a conflicting responder with a
-  *different* address makes it rename to `wa-2.local`, `wa-3.local`. Its own
-  announcements come back (multicast loopback) and mDNS reflectors on the LAN
-  echo them, so a record carrying one of our own addresses is not a conflict.
-- **Clock**: before connecting, wait until `now > buildTime` (embedded with
-  `-X main.buildTime`) and, in managed mode, `adjtimex` reports `STA_UNSYNC`
-  cleared; give up after 2 minutes with a warning; `!status` and the Status
-  page then show "clock not synced".
+  `auto`, the AP runs while unpaired or while nothing else works (when the
+  adapter supports AP mode); a failed client connect goes to the AP (unpaired
+  / no ethernet) or back to `off` with a 5 min retry; an idle AP with saved
+  networks goes back to client mode after 5 min when one of them is visible.
+  `always`/`never` override.
+- **mDNS & LAN peer discovery (`wat-0sa`)**: claims `wa.local` using RFC 6762
+  §8.1 probing (3 probes × 250 ms before announcing); on conflict with a
+  different host's address, increments `wa-2.local` … `wa-99.local` and falls
+  back to a MAC-derived name (`wa-<6 mac hex>.local`) after `wa-99`. Answers
+  `A` queries on every interface with that interface's IPv4 (TTL 120,
+  cache-flush) for multicast queries and RFC 6762 §6.7 unicast/legacy
+  one-shot replies. Own announcements echoed by multicast loopback or a LAN
+  reflector are ignored as non-conflicts. Also advertises DNS-SD services
+  (`_wat._tcp.local.` and `_http._tcp.local.`) and runs a 30 s peer browser
+  (`mdns/peer.go`) so other `wa-transcriber` instances on the LAN appear on
+  `/` and `/network`.
+- **Clock & network gate**: on barebones images, pure-Go `internal/sntp`
+  queries NTP and steps/slews the system clock without BusyBox `ntpd`. Before
+  WhatsApp connects, `netmgr.WaitNetwork` waits for a routable IPv4 address
+  and a usable resolver in `/etc/resolv.conf`, and `clock.go` waits until
+  `now > buildTime` (embedded with `-X main.buildTime`) and, in managed mode,
+  `adjtimex` reports `STA_UNSYNC` cleared (bounded at 2 minutes, logging a
+  warning; `!status` and the Status page then show "clock not synced").
 - **Reset**: `!reset` and the web factory reset call `Manager.Erase()`, which
   deletes `wifi.json`.
 
 ## 8. Storage
 
-- `/data` (or `-data` / `WAT_DATA`): `session.db` (+ `-wal`, `-shm`),
-  `config.json` (0600), later `wifi.json`.
-- Image: read-only root, `/tmp` `/run` `/var/log` on tmpfs; only `/data`
-  is written (config changes + whatsmeow's small writes per message for its
-  encryption state — unavoidable).
+- `/data` (or `-data` / `WAT_DATA`):
+  - `session.db` (+ `-wal`, `-shm`) — whatsmeow SQLite session store;
+  - `config.json` (0600) — settings and password hash;
+  - `wifi.json` (0600) — saved WiFi networks (PBKDF2 PSKs / open) and `ap_policy`;
+  - `chats.json` — recently observed chats (friendly names, JIDs, LIDs; `wat-34s`);
+  - `transcripts.json` — bounded recent transcription history (`wat-wnp`);
+  - `/data/bin/` — M9 binary update slots (`state.json` + up to 3 binaries);
+  - `/data/updates/` — transient `.part` downloads (pruned at boot) and image update state;
+  - `/data/rollback/` — pre-update `config.json` + `session.db` snapshots.
+- Image: read-only root; `/dev/shm`, `/tmp`, `/run`, `/var/log`, `/var/lib`,
+  and `/var/lib/misc` on tmpfs; only `/data` is written (config/history
+  changes + whatsmeow's small writes per message for its encryption state —
+  unavoidable).
 
 ## 9. Packaging
 
-- `make build | build-arm7 | build-arm64 | build-amd64 | dist | test | docker`.
+- `make build | build-arm6 | build-arm7 | build-arm64 | build-amd64 | dist | test | vet | docker | sign-manifest | release | release-images | serialrun`.
+- Local releases: `make release` (`tools/release-binary.sh`) builds, signs
+  `manifest.json`, and publishes binary releases; `make release-images`
+  (`tools/release-images.sh`) packages and publishes the 4 board OTA rootfs
+  images (`beagle.img`, `cubie.img`, `rpi1.img`, `rpi2.img` — 160 MiB
+  `rootfs.ext4`) alongside the signed manifest.
 - Docker: static binary + CA certificates + tzdata on `scratch`, multi-arch
   through `--platform=$BUILDPLATFORM` cross-compilation.
-- Images: Buildroot, one board config per target, shared userspace (M6).
+- Images: barebones Buildroot (D19), one board config per target (`rpi1`,
+  `rpi2`, `bbb`, `cubie`), shared userspace (`os/`).
 
 ## 10. Memory budget
 
@@ -325,13 +416,12 @@ History sync is reduced to the minimum at pairing and its blobs are never
 downloaded (`ManualHistorySyncDownload`), which keeps pairing light on
 128 MB boards.
 
-## 11. Binary updates (milestone 9, boards only)
+## 11. Updates and internal flash (M9, M10, M11 — boards only)
 
-Scope: the *binary*, not the OS image. Docker is explicitly out — the image
-is `scratch` and `/wa-transcriber` is immutable, so there the update directory
-is unset (the feature is off) and the UI says "pull the image". Full-image
-updates need a second root slot plus `swupdate`/RAUC: later, and they force a
-card reflash because the partition table changes.
+Scope: binary updates (M9, D17), A/B OS rootfs updates (M10, D18), and SD-to-eMMC
+installation (M11). Docker is explicitly out — the container image is `scratch`
+and `/wa-transcriber` is immutable, so there `-update-dir` is unset (the feature
+is off) and the UI says "pull the image".
 
 ```text
 /usr/bin/wa-transcriber          factory binary, read-only rootfs, the bootstrap
@@ -341,9 +431,11 @@ card reflash because the partition table changes.
 /data/rollback/<ver>/            config.json + session.db snapshot before a first start
 ```
 
-`inittab` starts the *factory* binary; before anything else `main` runs the
-bootstrap (`-update-dir`, empty = feature off; `-version` and `-healthcheck`
-skip it):
+In init mode (D19), the kernel starts the *factory* binary as PID 1 and
+`initDefaults` (`cmd/wa-transcriber/initmode.go`) enables `-update-dir /data/bin`
+and `-bootstrap /usr/bin/wa-transcriber` automatically. After `boot.Setup`
+mounts `/data`, `main` runs the bootstrap gate (`-update-dir`, empty = feature
+off; `-version` and `-healthcheck` skip it):
 
 1. `pending` present and its hash matches → promote (`previous = active`,
    `active = pending`, delete the file of the slot that fell out of the
@@ -359,7 +451,8 @@ A newer factory binary (card reflashed, `/data` kept) wins over an older
 active one, so a flash is always an upgrade; the reverse is never a silent
 downgrade. Restart is `syscall.Exec(<bootstrap path>)`, the same mechanism as
 `!reset` (D11) — not `os.Executable()`, which would be the `/data` file and
-skip the gate, and not `exit`+`respawn`, which busybox throttles (wat-f2z.16).
+skip the gate (and as PID 1, exiting would panic the kernel instead of
+restarting).
 Exec of a non-executable or wrong-arch file fails *in the old process*, so
 that case falls back without a single crash.
 
@@ -399,17 +492,23 @@ layout, or a manifest needing a newer one) is reported once and the binary
 path runs instead.
 
 **The OS image is a separate mechanism (M10, D18)**: two root slots, the
-boot partition chooses, `/data` is untouched, and a boot counter falls back
-the same way M9's try counter does. The card layout is p1 boot (FAT), p2 root
-A, p3 root B, p4 data; both roots are ext4 of the same size (160M, labels
-`wat-root-a`/`wat-root-b`), root B is empty in a fresh image, and data is
-still made on the first boot. The boot file names the slot by device path
-(`root=/dev/mmcblk0p2` for the first boot), computed from the running root so
-it works on SD and eMMC alike. The two share the manifest, the signature
-and the health timer, nothing else: the binary update is a file on `/data`,
-the image update is a block device. M11 adds the install of the whole card to
-the BeagleBone Black's eMMC, which is the same layout written from one device
-to another instead of over the network.
+boot partition chooses, `/data` is untouched, and a userspace try counter in
+`/data` flips the boot file back after three unconfirmed starts (the separate
+U-Boot bootcounter `wat-kfd.6` was dropped). The card layout is p1 boot (FAT),
+p2 root A, p3 root B, p4 data; both roots are ext4 of the same size (160 MiB,
+labels `wat-root-a`/`wat-root-b`), root B is empty in a fresh image, and data
+is created on first boot by `internal/boot/disk.go` + `internal/part`. OTA
+release images (`beagle.img`, `cubie.img`, `rpi1.img`, `rpi2.img`) are the raw
+160 MiB `rootfs.ext4` filesystems written directly into the inactive root slot
+(never a full SD image). The boot file (`extlinux.conf` on BBB/Cubieboard 1,
+`cmdline.txt` on Pi 1/2) names the slot by device path (`root=/dev/mmcblk0p2`
+for the first boot), computed from the running root so it works on SD and eMMC
+alike. The two share the manifest, the signature and the health timer, nothing
+else: the binary update is a file on `/data`, the image update is a block
+device. M11 adds the install of the whole card to the BeagleBone Black's eMMC
+(Cubieboard 1 has raw NAND flash rather than eMMC, so `internal/flash` applies
+to the BBB eMMC only), which is the same layout written from one device to
+another instead of over the network.
 
 **Install to the internal storage (M11).** `wa-transcriber -flash /dev/mmcblk1`
 (confirmed with `-flash-confirm /dev/mmcblk1`, the full device path or its
@@ -423,14 +522,15 @@ be written. The type is the primary discriminator; the `removable` flag is
 not, because on the BeagleBone Black both the SD slot and the eMMC report
 `removable=0` (only `device/type` = `MMC` plus "not the running disk" tells
 them apart there), so it is only printed in the refusal line. Zero candidates
-is "no internal storage" (the Pi 2's one line), two or more is a refusal that
-lists what was seen, and a device the owner names has to pass the same checks.
+is "no internal storage" (Pi 1/2 and Cubieboard 1, whose onboard flash is raw
+NAND rather than MMC), two or more is a refusal that lists what was seen, and a
+device the owner names has to pass the same checks.
 What is copied is the MBR and the three system partitions — p1 boot
 (MLO/U-Boot, kernel, boot file, `wat.txt`), p2 root A, p3 root B — each at the
 offset it already has, because the partition table is copied with them; DATA
-is *not* cloned (it is created on the new disk by `S01data` as on a fresh card
-and filled from what the install staged), and nothing after p3 is written, so
-a 400 MB card fits a 4 GB eMMC. Every region is hashed while it is read and
+is *not* cloned (it is created on the new disk by `internal/boot/disk.go` as on
+a fresh card and populated by `internal/boot/migrate.go` from what the install
+staged), and nothing after p3 is written, so a ~400 MB card fits a 4 GB eMMC. Every region is hashed while it is read and
 again as it is written, the write is fsynced, and then the destination is read
 back and both sides re-hashed before anything says "remove the card and
 reboot": a read-back that differs is the one check that separates "the
@@ -467,8 +567,9 @@ Four things this had to learn on the board, each now pinned by a test:
   reports the token it wrote;
 
 - the kernel still holds the target's **old** partition table after the clone,
-  so `<target>p1` is unmountable (`EINVAL`) until `partx -u <disk>` makes the
-  kernel re-read it — hence the re-read seam, best effort, before the mount;
+  so `<target>p1` is unmountable (`EINVAL`) until `part.RereadTable`
+  (`BLKRRPART` ioctl, replacing the removed `partx -u`) makes the kernel
+  re-read it — hence the re-read seam, best effort, before the mount;
 - the temp name of a staged file must be legal on **VFAT**:
   `.staging:config.json` failed with EINVAL and staged nothing, so the prefix
   is `wat-staging-`;
@@ -476,8 +577,7 @@ Four things this had to learn on the board, each now pinned by a test:
   `unmount(2)`; a remount alone left `<target>p1` mounted, the next install
   then refused (it must not write under a live mount), and the FAT stayed
   writable for no reason. The remount call also passes its arguments in the
-  documented `(dir, "", "remount,ro")` form, which the default implementation
-  used to turn into `mount -o remount,ro <dir> ""`.
+  documented `(dir, "", "remount,ro")` form.
 
 Every step — clone per region, read-back, table re-read, mount, each file with
 its size and duration, marker, unmount — goes through `Request.Logf`, which is
@@ -501,18 +601,13 @@ reloads the page every 5 s, which is the whole polling mechanism — no new
 endpoint, and the log still has every 16 MB line. Same reasoning as the
 `!reset` re-exec: a long operation belongs to the device, not to a connection.
 
-Two more from the first real migration, both in `S01data`:
+Two edge cases pinned by tests in `internal/boot/migrate.go`:
 
-- **`/data` may already be mounted** when the script runs (finishing a
-  migration from a shell, or a second run in one boot). It now asks
-  `mountpoint` first; before, mount answered `EBUSY` and the repair path ran
-  `e2fsck` on a live filesystem, which refuses, so the migration silently did
-  not happen;
-- the **marker is removed after `/boot` is made writable**, not before: `rm`
-  on the read-only boot partition failed while the log said the marker was
-  gone, so a migrated device kept re-copying on every boot. The cleanup
-  remounts `/boot` rw, removes the marker and the staged files, checks each
-  removal, remounts ro, and logs exactly which of those happened.
+- **`/data` may already be mounted** on re-exec, so `internal/boot/disk.go`
+  checks `/proc/self/mountinfo` before attempting to mount or run `e2fsck`;
+- the **marker is removed after `/boot` is remounted writable**, not before:
+  cleanup remounts `/boot` rw, removes the marker and staged files, checks each
+  removal, remounts ro, and logs what happened.
 
 The free space on the FAT is checked with statfs before the first
 byte, with the cluster rounding; if the files do not fit, the clone is still
@@ -521,23 +616,23 @@ session could not be staged (needs N, M free) and that the device will boot
 unpaired with its pairing left on the card. The `from <device>` line is still
 written and still read, for a board whose first boot happens with the card
 inserted, but nothing depends on it. On the first start from the eMMC, after
-`S01data` has created and mounted the new DATA, the script copies each listed
-file from `/boot/wat-migrate.d/` (falling back to the `from` device for a file
-that is not staged) to a temp name in `/data`, fsyncs and renames it, and
-deletes the marker only when all of them are in; then it deletes
-`wat-migrate.d` with `/boot` writable for a moment (if that remount fails the
-copy already stands and the leftovers are a few kB). A power cut at any point
-leaves the marker in place and the next boot copies everything again onto
-identical files, and no source is ever written. Without the marker the device
-boots unpaired, which is the only cost of an interrupted migration and not of
-an interrupted clone.
+`internal/boot/disk.go` has created and mounted the new DATA,
+`internal/boot/migrate.go` copies each listed file from `/boot/wat-migrate.d/`
+(falling back to the `from` device for a file that is not staged) to a temp
+name in `/data`, fsyncs and renames it, and deletes the marker only when all of
+them are in; then it deletes `wat-migrate.d` with `/boot` writable for a moment
+(if that remount fails the copy already stands and the leftovers are a few kB).
+A power cut at any point leaves the marker in place and the next boot copies
+everything again onto identical files, and no source is ever written. Without
+the marker the device boots unpaired, which is the only cost of an interrupted
+migration and not of an interrupted clone.
 
 ## 12. Init mode and barebones appliance (D19)
 
 All four board images ship a **barebones Buildroot appliance** (`BR2_INIT_NONE=y`,
 `BR2_SYSTEM_BIN_SH_NONE=y`, `BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_DEVTMPFS=y`,
-`# BR2_PACKAGE_BUSYBOX is not set`) where the bootloader starts the transcriber
-directly as PID 1:
+`# BR2_PACKAGE_BUSYBOX is not set`, `BR2_PACKAGE_WPA_SUPPLICANT_CTRL_IFACE=y`)
+where the bootloader starts the transcriber directly as PID 1:
 
 ```
 append root=/dev/mmcblk0p2 … init=/usr/bin/wa-transcriber
@@ -546,7 +641,8 @@ append root=/dev/mmcblk0p2 … init=/usr/bin/wa-transcriber
 BusyBox, `/bin/sh`, `/etc/inittab`, `/etc/init.d/*`, `getty`, `kmod`, `mdev`,
 `util-linux`, `dnsmasq`, `iw`, and `wpa_cli` are stripped from every image.
 The read-only rootfs contains only `/usr/bin/wa-transcriber`, `e2fsprogs`
-(`mkfs.ext4`, `e2fsck`), `wpa_supplicant`, `hostapd`, WiFi firmware blobs,
+(`mkfs.ext4`, `e2fsck`), `wpa_supplicant` (with `ctrl_interface` enabled for
+pure-Go `wpactrl.go`), `hostapd`, WiFi firmware blobs,
 `wireless-regdb`, and CA certificates. All WiFi and hardware watchdog drivers
 are compiled built-in (`=y`) in `os/board/common/linux.fragment` alongside
 `CONFIG_FW_LOADER=y`, so the kernel probes hardware and loads firmware from
@@ -557,14 +653,20 @@ before the rest of the program starts, in this order:
 
 | Step | Implementation | Why the order |
 |---|---|---|
-| `mount /proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm` | `mount(2)` syscalls | the memory size, the sysfs device walk and every block node need them |
-| `mount` the tmpfs set (`/tmp`, `/run`, `/var/log`, `/var/lib`, `/var/lib/misc`) | `mount(2)` syscalls | `/etc/resolv.conf` is a symlink into `/tmp` created by `post-build.sh`, so the DHCP client needs `/tmp` mounted first |
-| `Sethostname` from `/etc/hostname` | `sethostname(2)` | nothing else sets the hostname |
-| Bring up `lo` | `SIOCSIFFLAGS` ioctl | local health checks on `127.0.0.1` require loopback up |
-| `/boot` = p1 of the running root's disk, vfat, `ro` | `mount(2)` | `wat.txt` (setup AP key, `console=`) and the image updater read it |
-| Built-in driver check (fallback `modprobe` if present) | `os.Stat(/dev/watchdog)` | no-op when watchdog and WiFi drivers are built-in (`=y`) |
+| `mount /proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm` and the tmpfs set (`/tmp`, `/run`, `/var/log`, `/var/lib`, `/var/lib/misc`) | `mount(2)` syscalls (`pseudoMounts`) | the memory size, sysfs walks, block nodes, and `/tmp` (where `/etc/resolv.conf` symlinks) must exist first |
+| Bring up `lo` | `SIOCSIFFLAGS` ioctl (`ifUp`) | local health checks on `127.0.0.1` require loopback up |
+| `/boot` = p1 of the running root's disk, vfat, `ro` | `mount(2)` (`mountBoot`) | must be mounted before reading `wat.txt` (`hostname=`, `leds=`, `console=`, setup AP key) and image updates |
+| `setHostname` from `hostname=` in `wat.txt` (fallback `/etc/hostname`) | `sethostname(2)` | applies installer-configured hostname before network/mDNS start |
+| `configureLEDs` from `leds=` in `wat.txt` (`wat-dlu`) | `/sys/class/leds/*/trigger` + `brightness` | lets users turn board status LEDs off (`leds=off`) early in boot |
+| Built-in driver check & hotplug hook | `loadModules` + `registerHotplug` | no-op when watchdog and WiFi drivers are built-in (`=y`); fallback `modprobe` only if present |
+| `reloadRegDB` + `coldplugUSB` / `reprobeUnboundUSB` (`wat-jrv`) | `netops.ReloadRegDB` + `/sys/bus/usb/drivers_probe` | built-in WiFi drivers (`rt2800usb`, `mt76x2u`, `rtl8xxxu`) probe before the rootfs is mounted, so `firmware`/`regulatory.db` fail at kernel init; re-loading regdb and writing unbound USB interfaces to `drivers_probe` brings `wlan0` up once `/` is mounted |
 | Opt-in built-in diagnostic console (`console=` in `wat.txt`) | pure-Go line console on UART / `tty1` / USB CDC-ACM configfs (`ttyGS0`) | started before `/data` so a board with a broken data partition is still inspectable; provides read-only commands (`help`, `uptime`, `mem`, `mounts`, `ip`, `ps`) plus `reboot` with no shell and no arbitrary exec |
-| `/data` = partition labelled `DATA` from p4 up, created via pure-Go MBR + `BLKPG` (`internal/part`) and formatted with `mkfs.ext4` on first boot, plus `/boot/wat-migrate` eMMC migration | `internal/boot/disk.go` + `internal/part` | the session and settings live there, and the boot gate re-execs a binary from it |
+| `/data` = partition labelled `DATA` from p4 up, created via pure-Go MBR + `BLKPG` (`internal/part`) and formatted with `mkfs.ext4` on first boot, plus `/boot/wat-migrate` eMMC migration | `internal/boot/disk.go` + `internal/boot/migrate.go` + `internal/part` | the session and settings live there, and the boot gate re-execs a binary from it |
+
+Once running, `internal/boot/hdmi.go` (`wat-n1e`) also prints a compact web-UI
+URL banner to `/dev/tty1` (HDMI framebuffer console) whenever addresses change
+and reprints pairing QRs cleanly so a headless board plugged into a TV/monitor
+is immediately usable without a serial cable or mDNS.
 
 The safety rules survive the move to pure Go: an existing `DATA` filesystem is
 never touched, a partition carrying an unknown filesystem is left alone (the

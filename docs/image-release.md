@@ -6,11 +6,22 @@ the OS images for the **BeagleBone Black**, the **Cubieboard 1**, the
 `docs/ARCHITECTURE.md` §11 explains the mechanisms (D17 binary updates, D18 two
 root slots, M11 install); this file is the procedure, in the order that works.
 
-The Makefile has `make release-images KEY=$HOME/wat-update.key` to build all
-board images, stage their 160 MB `rootfs.ext4` slot images, generate and sign
-`manifest.json`, and publish the GitHub release in one command (add
-`VERSION=vX.Y.Z`, `MIN_FROM=vX.Y.Z`, or `BOARDS="cubie rpi1"` as needed).
-The manual procedure below explains each step under the hood.
+The Makefile provides two one-command signed release targets:
+
+- `make release-images KEY=$HOME/wat-update.key` (`tools/release-images.sh`) —
+  builds all board images, stages their 160 MiB `rootfs.ext4` slot images,
+  builds all four Linux binaries, generates and signs `manifest.json`, and
+  publishes the GitHub release (add `VERSION=vX.Y.Z`, `MIN_FROM=vX.Y.Z`, or
+  `BOARDS="cubie rpi1"` as needed).
+- `make release KEY=$HOME/wat-update.key` (`tools/release-binary.sh`) — builds
+  all four Linux binaries, generates and signs `manifest.json`, and publishes
+  a signed binary-only release (or pass `IMAGES=/dir` to include pre-staged
+  board slot images).
+
+When a release already carries `manifest.json.ed25519` (such as one published
+locally by `make release` or `make release-images`), the GitHub Actions
+`Release` workflow skips overwriting its binaries and manifest. The manual
+procedure below explains each step under the hood.
 
 ## What the device does with what you publish
 
@@ -45,8 +56,10 @@ If release URLs stop working, check visibility first.
   must be the base64 line in `release/update-pubkey.txt`, or the device will
   download the manifest and then reject the signature. If you regenerate the
   keypair, every device in the field needs a new image (the key is compiled in).
-- Space: each board image is ~369 MB raw; the release holds one asset per
-  board.
+- Space: each uploaded OTA release asset (`beagle.img`, `cubie.img`,
+  `rpi1.img`, `rpi2.img`) is the **160 MiB `rootfs.ext4`** slot image (the
+  local `os/_output/<board>/images/sdcard.img` files built for fresh card
+  flashing are ~353–411 MB each and are never uploaded as OTA assets).
 
 ## 1. Tag, and let CI build the binaries
 
@@ -56,9 +69,10 @@ git tag -a v0.2.0 -m "v0.2.0: what changed"
 git push origin v0.2.0
 ```
 
-The `Release` workflow (`on: push, tags: [v*]`) builds
-`dist/wa-transcriber-linux-{armv7,arm64,amd64}`, `SHA256SUMS` and an
-**unsigned** `manifest.json` (no `images` block), and creates the release.
+The `Release` workflow (`on: push, tags: [v*]`) builds all four Linux binaries
+`dist/wa-transcriber-linux-{armv6,armv7,arm64,amd64}`, `SHA256SUMS` and an
+**unsigned** `manifest.json` (no `images` block), and creates the release
+(skipping the upload if the release already has `manifest.json.ed25519`).
 Wait for it: `gh run list --limit 3`, or `gh run watch`.
 
 Do not upload hand-built binaries: the manifest hashes must match the assets
@@ -67,27 +81,39 @@ rejects the download.
 
 ## 2. Build the board images *from the tag*
 
+Rebuild the ARM Go binaries **after** tagging (clearing any stale pre-tag files
+in `dist/` first), and pass `VERSION=vX.Y.Z` explicitly so the binaries
+embedded inside the images report the exact release tag:
+
 ```sh
-make -C os bbb      # -> os/_output/bbb/images/sdcard.img
-make -C os cubie    # -> os/_output/cubie/images/sdcard.img
-make -C os rpi1     # -> os/_output/rpi1/images/sdcard.img
-make -C os rpi2     # -> os/_output/rpi2/images/sdcard.img
+rm -rf dist/wa-transcriber-linux-*
+make build-arm6 build-arm7 VERSION=v0.2.0
+
+make -C os bbb   VERSION=v0.2.0   # -> os/_output/bbb/images/{sdcard.img,rootfs.ext4}
+make -C os cubie VERSION=v0.2.0   # -> os/_output/cubie/images/{sdcard.img,rootfs.ext4}
+make -C os rpi1  VERSION=v0.2.0   # -> os/_output/rpi1/images/{sdcard.img,rootfs.ext4}
+make -C os rpi2  VERSION=v0.2.0   # -> os/_output/rpi2/images/{sdcard.img,rootfs.ext4}
 ```
 
-Build them **after** tagging: the version compiled into the binary comes from
-`git describe --tags --always --dirty`. An image built before the tag reports
-the previous version, and every device flashed with it would keep being offered
-the same release. A cold build (no `os/_output/<board>`) also needs the
-downloads in `os/_buildroot/buildroot-2024.02.9/dl`; the Debian-listed
-`linux-firmware` tarball alone is 364 MB.
+Each board build produces both a full `sdcard.img` (~353–411 MB, for fresh SD
+card flashing) and `rootfs.ext4` (the **160 MiB** root slot image used for OTA
+updates).
 
-Check the version inside the image before publishing (the file name tells you
-nothing):
+Build them **after** tagging: the version compiled into the binary comes from
+`git describe --tags --always --dirty` (or `VERSION=`). An image built before
+the tag — or reusing stale `dist/` binaries — reports the previous version, and
+every device flashed with it would keep being offered the same release. A cold
+build (no `os/_output/<board>`) also needs the downloads in
+`os/_buildroot/buildroot-2024.02.9/dl`; the Debian-listed `linux-firmware`
+tarball alone is 364 MB.
+
+Check the version inside each `rootfs.ext4` image before publishing (the file
+name tells you nothing):
 
 ```sh
 for b in bbb cubie rpi1 rpi2; do
   debugfs -R "dump /usr/bin/wa-transcriber /tmp/imgbin-$b" \
-          os/_output/$b/images/rootfs.ext2 2>/dev/null
+          os/_output/$b/images/rootfs.ext4 2>/dev/null
   printf '%-5s ' "$b"
   strings /tmp/imgbin-$b | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -u | tr '\n' ' '
   echo
@@ -110,8 +136,8 @@ mkdir -p /tmp/rel/dist /tmp/rel/images
 gh release download v0.2.0 --repo emdioh/wa-transcriber \
     --pattern 'wa-transcriber-linux-*' --dir /tmp/rel/dist --clobber
 
-# The A/B image updater writes each asset directly into the 160 MB inactive
-# root partition (p2/p3), so stage rootfs.ext4 — NOT the 369 MB sdcard.img.
+# The A/B image updater writes each asset directly into the 160 MiB inactive
+# root partition (p2/p3), so stage rootfs.ext4 — NOT the full disk image.
 cp os/_output/bbb/images/rootfs.ext4   /tmp/rel/images/beagle.img
 cp os/_output/cubie/images/rootfs.ext4 /tmp/rel/images/cubie.img
 cp os/_output/rpi1/images/rootfs.ext4  /tmp/rel/images/rpi1.img
@@ -160,7 +186,8 @@ make sign-manifest VERSION=v0.2.0 KEY=$HOME/wat-update.key
 ```
 
 It downloads `manifest.json` from the release, signs those exact bytes with
-`tools/wat-sign`, and uploads `manifest.json.ed25519`. Nothing else to do.
+`tools/wat-sign` — verifying the key against `release/update-pubkey.txt` before
+uploading — and uploads `manifest.json.ed25519`. Nothing else to do.
 
 ## 7. Verify before announcing it
 
@@ -170,9 +197,11 @@ base=https://github.com/emdioh/wa-transcriber/releases/latest/download
 
 curl -sL -o /tmp/live.json "$base/manifest.json"
 curl -sL -o /tmp/live.sig  "$base/manifest.json.ed25519"
-python3 -m json.tool /tmp/live.json | head -12          # version + images keys
-curl -sIL -o /dev/null -w 'image: %{http_code}\n' \
-    "https://github.com/emdioh/wa-transcriber/releases/download/v0.2.0/rpi2.img"
+python3 -m json.tool /tmp/live.json | head -20          # version + images keys
+for img in beagle.img cubie.img rpi1.img rpi2.img; do
+  curl -sIL -o /dev/null -w "$img: %{http_code}\n" \
+      "https://github.com/emdioh/wa-transcriber/releases/download/v0.2.0/$img"
+done
 ```
 
 Then check that what the release serves is what you hashed, and that the
@@ -218,18 +247,23 @@ cd /tmp/verifykey && go mod init verifykey >/dev/null 2>&1
 go run . ~/dev/wa-transcriber/release/update-pubkey.txt /tmp/live.json /tmp/live.sig
 ```
 
-And that the manifest's hashes are the published files:
+And that the manifest's hashes are the published files and every board image
+fits inside the 160 MiB (`167772160` bytes) root slot (catching an accidental
+full-disk image upload):
 
 ```sh
 python3 - <<'EOF'
-import json, hashlib
+import json
 m = json.load(open('/tmp/live.json'))
 for name, e in {**m.get('assets', {}), **m.get('images', {})}.items():
     print(name, e['file'], e['size'], e['sha256'][:16] + '…')
+for board, e in m.get('images', {}).items():
+    assert e['size'] <= 167772160, f"{board} ({e['file']}) exceeds 160 MiB: {e['size']}"
 EOF
 ```
 
-`images.<board>.sha256` must equal `sha256sum os/_output/<board>/images/rootfs.ext4`.
+`images.<board>.sha256` must equal `sha256sum os/_output/<board>/images/rootfs.ext4`,
+and every `images.<board>.size` must be `<= 167772160`.
 
 ## Rules that bite
 

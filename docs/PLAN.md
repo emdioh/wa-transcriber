@@ -1,7 +1,7 @@
 # Implementation plan for the remaining milestones
 
 Audience: an engineer joining the project. Read
-[ARCHITECTURE.md](ARCHITECTURE.md) first (decisions D1–D15 explain *why*
+[ARCHITECTURE.md](ARCHITECTURE.md) first (decisions D1–D19 explain *why*
 things are the way they are; do not change them without discussing it) and
 [STATUS.md](STATUS.md) (what already works).
 
@@ -74,26 +74,21 @@ multi-arch container image.
 
 **Gate in**: none.
 
-**Status (2026-11-20): CI green, v0.1.0 released.** `-healthcheck` and
-`GET /healthz` exist and are tested (the probe also works while the setup AP
-runs), the Dockerfile runs as uid 65532 on `:8080` with a `HEALTHCHECK`, and
-CI runs gofmt, vet, `go test -race ./...` and `make dist` on every push. Tag
-`v0.1.0` published the three binaries with `SHA256SUMS` and the multi-arch
-image (`ghcr.io/emdioh/wa-transcriber`, tags `v0.1.0`/`0.1.0`/`latest`, now
-private because the repository is private). Image sizes are now
-logged per platform (`v0.1.1`: 9.1 MB amd64, 8.4 MB arm64, 8.7 MB armv7
-compressed; `docker image ls` 24.5 MB), so the < 30 MB criterion holds. The container now runs
-healthy on amd64 and shows the pairing QR (owner check); still open: an
-end-to-end transcription, the `!reset` re-exec, restart keeping the pairing,
-an arm host, and branch protection on `main`. One real-world catch found on
-the owner's host: a volume created by the old root image cannot be written by
-uid 65532, so startup now fails with the exact `chown` command instead of
-serving a UI whose saves fail. Podman re-checked the whole flow (fresh
-volume owner 65532, healthy, setup, real pairing, an OpenRouter
-transcription, pairing survives a restart, root-owned volume fails fast) and
-exposed a 20 GB Docker build context from `os/_output`, now excluded in
-`.dockerignore`. The `!reset` re-exec is verified too (same container, restarts=0, back in
-setup mode). Remaining: an arm host.
+**Status (2026-12-23): CI green, `v0.1.0`/`v0.1.1`/`v0.2.0` released.**
+`-healthcheck` and `GET /healthz` exist and are tested (the probe also works
+while the setup AP runs), the Dockerfile runs as uid 65532 on `:8080` with a
+`HEALTHCHECK`, and CI runs gofmt, vet, `go test -race ./...` and `make dist`
+(now producing **four** binaries: `armv6`, `armv7`, `arm64`, `amd64`) on every
+push. Local release helpers `make release` (`tools/release-binary.sh`) and
+`make release-images` (`tools/release-images.sh`) build, sign `manifest.json`,
+and publish binary and OTA image assets. Image sizes are logged per platform
+(`v0.1.1`: 9.1 MB amd64, 8.4 MB arm64, 8.7 MB armv7 compressed; `docker image
+ls` 24.5 MB, under the 30 MB target). Podman verified the full container flow
+on amd64 (fresh volume owner 65532, healthy, setup, real pairing, OpenRouter
+transcription, pairing survives a restart, `!reset` re-exec without container
+restart, root-owned volume fails fast with `chown` hint); `.dockerignore`
+excludes `os/_output`. Remaining: running the container on an arm host (and
+branch protection on `main`).
 
 ### Steps
 
@@ -184,6 +179,13 @@ None.
 
 ## M2 — Experiment: invisible coordination signals
 
+**Status (2026-12-22): done.** Results and decision recorded in
+[docs/experiments/M2-results.md](experiments/M2-results.md): V1 (empty
+reaction with `GroupingKey="wat/claim/1"`) and V3
+(`ContextInfo.ConversionSource="wat/1"`) achieved 20/20 delivery, p95 latency
+950 ms, and zero notifications or visible artifacts across clients. Decision:
+**Claim = V1, Tag = V3**, enabling claim mode by default in M3b.
+
 Goal: find out, on real phones, whether two binaries can exchange signals
 inside a chat **without any human noticing**. This is research: the output is
 a results document and a decision, not product code.
@@ -272,12 +274,14 @@ disabled, deterministic delay, skip when a tagged transcription already
 exists; rare duplicates accepted). The claim mode stays behind a switch until
 M2 produces a usable variant, then it is turned on by default.
 
-**Status (2026-11-19): done in observe-only mode.** `internal/coord` (rank,
-delay, settle window, watchdog takeover), the wire format (`wat/claim/1`
-grouping key, `wat/1` `ConversionSource` tag, legacy prefix), the bot
-integration and the simulation tests are in. `-coord-claims` /
-`WAT_COORD_CLAIMS=1` enables real claims; M2 decides whether it becomes the
-default. The field tests (exit criteria below) still need two accounts.
+**Status (2026-12-23): done in code, claims ON by default.** `internal/coord`
+(rank, delay, settle window, watchdog takeover), the wire format (`wat/claim/1`
+grouping key, `wat/1` `ConversionSource` tag, legacy prefix), bot integration,
+and simulation tests are in. After M2 proved V1/V3 invisible and 20/20
+reliable, claim mode is ON by default (`-coord-claims=true`; pass
+`-coord-claims=false` / `WAT_COORD_CLAIMS=0` for observe-only). Coordination is
+bypassed when effective delivery mode is `self` or `local` (`wat-wnp`). The
+live 2-account voice-note field test remains open in `wat-czz.4`.
 
 ### Design to implement
 
@@ -386,9 +390,20 @@ Goal: the device is always reachable: ethernet with DHCP or link-local,
 saved WiFi networks, or its own setup access point; `wa.local` resolves on
 every network; WiFi is configured from the web UI.
 
-**Status (2026-11-19): done.** Steps 1–12 are implemented and unit-tested
-with scripted fakes (`internal/netmgr`, `internal/netmgr/mdns`). The dongle
-gate and the on-device scenarios moved to **M5b**.
+**Status (2026-12-23): done (and migrated to pure Go under D19).** Steps 1–12
+are implemented and unit-tested with fakes (`internal/netmgr`,
+`internal/netmgr/mdns`). Since the initial M5 implementation, external tools
+`dnsmasq`, `udhcpc`, `arping`, `ip`, `iw`, `wpa_cli`, and BusyBox `ntpd` have
+been replaced with pure-Go packages: `apsrv` (DHCP + option 114 + wildcard
+DNS), `dhcpc` (DHCPv4 + link-local), `netops` (netlink/ioctl link & address
+ops, `AddrReplacePrimary`, nl80211 AP check, `ReloadRegDB`), `wpactrl.go`
+(Unix control socket), and `internal/sntp`. Additional improvements landed:
+mDNS RFC 6762 §8.1 probing, MAC fallback, and DNS-SD `_wat._tcp.local.` peer
+browsing in `mdns/peer.go` (`wat-0sa`), on-demand temporary `wpa_supplicant`
+for `Scan` (`wat-kz8`), 2 KiB stderr tail in `execRunner.Start` (`wat-avv`),
+open WiFi networks (`wat-qro`), persisted `ap_policy` (`wat-xwn`), and
+nl80211 AP capability reporting (`wat-vrg`). The dongle gate and on-device
+scenarios live in **M5b**.
 
 **Gate in**: none (M4 done).
 
@@ -557,7 +572,8 @@ it changes interfaces and binds port 53/67/5353).
 1. Unit tests for parsers, golden configs, the state-machine table and mDNS
    packets pass with `-race`.
 2. `-network none` behaviour unchanged (Docker and dev machines).
-3. `gofmt`, `go vet` clean; `make dist` still produces the three binaries.
+3. `gofmt`, `go vet` clean; `make dist` produces all four binaries (`armv6`,
+   `armv7`, `arm64`, `amd64`).
 
 ### Gate out
 
@@ -571,8 +587,8 @@ validation is **M5b** and gates v1.0, not M6.
 Goal: prove that the network manager actually works on the boards, and pick
 the WiFi dongle.
 
-**Gate in**: M5 code done; a Raspberry Pi 2, a Cubieboard (Allwinner A10,
-ARMv7, 1 GB) and a WiFi dongle. This milestone needs hardware and blocks
+**Gate in**: M5 code done; target boards (Raspberry Pi 1/2, BeagleBone Black,
+Cubieboard 1) and a WiFi dongle. This milestone needs hardware and blocks
 **v1.0** only.
 
 **Why separate**: everything in M5 is verifiable only on a real network
@@ -582,14 +598,17 @@ blocking anything else.
 
 ### Steps
 
-1. **Dongle gate** on both boards with **Raspberry Pi OS Lite** (Pi 2) and
-   **Debian/Armbian** (Cubieboard): record `lsusb`,
-   `iw list | grep -A 10 "Supported interface modes"` and the driver
-   (`readlink /sys/class/net/wlan0/device/driver`). **Pass** if `AP` is
+1. **Dongle gate** on a normal distro (**Raspberry Pi OS Lite** on Pi 1/2 or
+   **Debian/Armbian** on Cubieboard / BBB): record `lsusb`,
+   `iw list | grep -A 10 "Supported interface modes"` (note: `iw` is for
+   Pi OS / Armbian only — our barebones Buildroot images strip `iw` and probe
+   AP capability directly via `nl80211` in `internal/netmgr/netops`) and the
+   driver (`readlink /sys/class/net/wlan0/device/driver`). **Pass** if `AP` is
    listed and a 10-minute manual hostapd test lets a phone connect.
    **Fail** → buy an RT5370 or MT7612U dongle and repeat.
-2. Run the binary in managed mode as a systemd service and execute the eight
-   scenarios, three times each, on the Pi 2 and on the Cubieboard.
+2. Run the binary in managed mode (systemd service on a distro, or directly on
+   the barebones image) and execute the scenarios, three times each, on the
+   boards (Pi 1/2, BBB, Cubieboard 1).
 3. Record everything in [hardware.md](hardware.md). After M6 the same
    scenarios are repeated on the images (M6 exit criteria), so this milestone
    is "the code works on a normal distro".
@@ -628,28 +647,30 @@ of M6's exit criteria and, together with M6, **v1.0**.
 
 ## M6 — Buildroot images
 
-Goal: flashable SD-card images for the Raspberry Pi 2 and the BeagleBone
-Black: boot in < 30 s to a working device, read-only root, data on its own
-partition, survives power cuts.
-
-Added 2026-11-25: a **Raspberry Pi 1/Zero** target (`make -C os rpi1`) as
-well, because the owner's board turned out to be a Pi 1: BCM2835 is ARMv6, so
-it needs its own toolchain, kernel config (`bcmrpi`), dtbs (`bcm2708`) and a
-`GOARM=6` binary (`BR2_PACKAGE_WA_TRANSCRIBER_ARCH="armv6"`). Same layout and
-boot files as the Pi 2 image.
+Goal: flashable SD-card images for all four boards — **Raspberry Pi 1/Zero**
+(`rpi1`, ARMv6), **Raspberry Pi 2/3** (`rpi2`, ARMv7), **BeagleBone Black**
+(`bbb`, ARMv7), and **Cubieboard 1** (`cubie`, Allwinner A10 ARMv7, `wat-byw`):
+boot in < 30 s to a working device, read-only root, data on its own partition,
+survives power cuts.
 
 **Gate in**: M5 steps done (the code is complete and unit-tested; its
-hardware validation is M5b and does *not* block building images). The second
-board is a **BeagleBone Black** (AM3358, ARMv7, 512 MB RAM, microSD boot).
+hardware validation is M5b and does *not* block building images).
 
-**Status (2026-11-19): build side done.** `os/` holds the BR2_EXTERNAL tree
-pinned to Buildroot 2024.02.9; `make -C os check` validates it and
-`make -C os rpi2|bbb` produce `os/_output/<board>/images/sdcard.img`
-(192 MB raw: 38.6 MB gzipped for the Pi 2, 47.8 MB for the BeagleBone
-Black). Both images were inspected offline: boot partition contents, the
-read-only root filesystem, the init scripts and the binary in
-`/usr/bin/wa-transcriber`. Nothing has been booted yet; the runtime exit
-criteria below need the boards.
+**Status (2026-12-23): build side done for all 4 boards; Pi 1, Cubieboard 1,
+and BBB booted on hardware.** `os/` holds the BR2_EXTERNAL tree pinned to
+Buildroot 2024.02.9; `make -C os check` validates it and
+`make -C os rpi1|rpi2|bbb|cubie` produce
+`os/_output/<board>/images/sdcard.img` (~353–411 MB raw with the M10 two-slot
+160 MiB A/B root layout). Under **D19 (M12)**, the original BusyBox /
+`/etc/inittab` / `S01data` userspace design below was superseded by the
+barebones PID 1 appliance (`BR2_INIT_NONE=y`, `init=/usr/bin/wa-transcriber`,
+pure-Go `internal/boot` + `internal/part` + `internal/sntp`). Pi 1 boots PID 1
+end to end on hardware (`/data`, Ethernet DHCP, SNTP, WhatsApp QR, `wlan0`
+after `wat-jrv`), Cubieboard 1 boots on hardware, BBB booted on hardware (PID
+1 boot pending in `wat-b14.1`), and `rpi2` boots under `qemu -M raspi2b`.
+Local `make release-images` packages and publishes the 4 OTA `rootfs.ext4`
+images. The runtime exit criteria below (50 power cuts, watchdog, soak, M5b
+scenarios) still need hardware.
 
 ### Steps
 
@@ -700,10 +721,10 @@ criteria below need the boards.
    - `::respawn:/usr/bin/wa-transcriber -data /data -network managed
      -listen :80` (respawn covers crashes; the binary re-execs itself for
      reset).
-8. **Build automation**: `make -C os rpi2` / `make -C os beagle` produce
-   `os/output/<board>/images/sdcard.img`; a release workflow job builds both
-   on tags with the Buildroot `dl/` directory and ccache cached (a cold
-   build takes about an hour).
+8. **Build automation**: `make -C os rpi1` / `rpi2` / `bbb` / `cubie` produce
+   `os/_output/<board>/images/sdcard.img` (and `rootfs.ext4`); local
+   `make release-images` (`tools/release-images.sh`) packages and uploads the
+   OTA rootfs images and signed manifest.
 9. **Docs**: README "Flashing" section (Raspberry Pi Imager / `dd`, how to
    edit `wat.txt`, first boot walkthrough); upgrades in v1 = reflash the
    image; `/data` is lost unless the data partition is kept — document how
@@ -746,9 +767,17 @@ Tag **v1.0**. Images attached to the release.
 M6 images build. Code and tests need no hardware; only the field test does.
 
 **Decision**: D17 in [ARCHITECTURE.md](ARCHITECTURE.md). The unit of update
-is the **binary**. The OS image stays a reflash (it needs a second root slot
-and `swupdate`/RAUC, which changes the partition table); Docker is out, the
-scratch image has nothing to exec from a volume.
+is the **binary** (full-image updates are handled separately by M10 / D18).
+Docker is out: the scratch image has nothing to exec from a volume.
+
+**Status (2026-12-23): code done, BBB flow verified, signing key committed.**
+`internal/update`, `tools/wat-{keygen,sign,manifest}`, `make release`, and the
+System page card are complete; `release/update-pubkey.txt` holds the signing
+public key, `initDefaults` enables `-update-dir /data/bin` and `-bootstrap`
+automatically on barebones images (no `inittab`), and `wat-t3l.8` hardened
+installs for slow links. Check, install, promote, auto-rollback after 3
+crashes, and mid-download `kill -9` were verified on the BBB; Pi 2 and
+power-cut field tests remain in `wat-t3l.6`.
 
 ### Steps
 
@@ -817,33 +846,40 @@ device one last reflash.
 `manifest.json` exists and the owner holds the key. Hardware: a BeagleBone
 Black and a Pi 2 running a v1.1 image.
 
-**Decision**: the OS is updated by writing a **second root slot**, never over
-the running one, and `/data` is never touched by an image update.
+**Decision**: D18 in [ARCHITECTURE.md](ARCHITECTURE.md). The OS is updated by
+writing a **second root slot**, never over the running one, and `/data` is
+never touched by an image update.
 
-Layout today: p1 boot (FAT), p2 root (ext4, read-only), p3 data (ext4, made on
-first boot). Layout for M10: p1 boot, **p2 root A, p3 root B** (both ext4,
-read-only), p4 data. Moving from one root to two changes the partition table
-and the root's identity, so it costs exactly one reflash; after that every
-image update is in place.
+**Status (2026-12-23): code and 4-board A/B layout shipped.** All four board
+images now ship the 4-partition A/B layout (`p1` FAT boot, `p2` 160 MiB root
+A, `p3` 160 MiB root B, `p4` `/data` created on first boot by
+`internal/boot/disk.go`). Slot selection lives in `extlinux.conf` (BBB,
+Cubieboard 1) or `cmdline.txt` (Pi 1/2), and the userspace try counter in
+`/data` flips the boot file back after three unconfirmed starts; the separate
+U-Boot `bootcount` step (`wat-kfd.6`) was dropped and closed.
+`make release-images` packages all 4 OTA rootfs images (`beagle.img`,
+`cubie.img`, `rpi1.img`, `rpi2.img` = 160 MiB `rootfs.ext4`) and signs
+`manifest.json`, and `wat-kfd.7` fixed factory-slot reporting on the System
+card. Remaining: publishing a current image release and running the live
+over-the-network update + power-cut field test (`wat-hf9`).
+
+Layout: p1 boot (FAT), **p2 root A, p3 root B** (both ext4, 160 MiB,
+read-only), p4 data. Moving from one root to two changed the partition table
+once; after that every image update is in place.
 
 - The choice of slot lives in the **boot partition** (both bootloaders read
-  FAT): `uEnv.txt` on the BeagleBone Black, `config.txt` + `cmdline.txt` on
-  the Pi 2. An update writes the inactive slot, verifies it, then flips one
-  file and reboots.
+  FAT): `extlinux.conf` on the BeagleBone Black and Cubieboard 1,
+  `cmdline.txt` on the Pi 1/2. An update writes the inactive slot, verifies
+  it, then flips one file and reboots.
 - **Health gate, same shape as M9**: starting a slot that has not confirmed
-  itself bumps a counter; the running system confirms after 60 s (reuse the
-  existing timer) and clears it; three unconfirmed starts fall back to the
-  other slot. What is implemented counts starts **in userspace** and rewrites
-  the boot file back, so it covers an image that boots but whose app never
-  becomes healthy — the realistic failure of an image update. A kernel or an
-  init that never reaches userspace needs the U-Boot `bootcount`
-  (`BOOTCOUNT_LIMIT`, `ENV_IS_IN_FAT` and `bootlimit` are already in the
-  image's U-Boot, `bootlimit` is 0), which can only be proven by flashing and
-  is tracked as its own step (wat-kfd.6).
-- **Manifest**: `manifest.json` gains `images: {beagle: {...}, rpi2: {...}}`
+  itself bumps a userspace counter in `/data`; the running system confirms
+  after 60 s (reusing the M9 health timer) and clears it; three unconfirmed
+  starts rewrite the boot file back to the previous slot and reboot. (Step 6,
+  U-Boot `bootcount` `wat-kfd.6`, was dropped.)
+- **Manifest**: `manifest.json` carries `images: {beagle, cubie, rpi1, rpi2}`
   with file, sha256, size and the **layout version** it requires. Same key,
   same signature. A device still on the old table prints "reflash once to
-  enable image updates" instead of downloading 200 MB.
+  enable image updates" instead of downloading 160 MiB.
 
 ### Steps
 
@@ -893,7 +929,15 @@ image update is in place.
 
 Why: the BeagleBone Black has a 4 GB eMMC and SD cards die. A device running
 from eMMC has no card to lose, and M9/M10 work there unchanged because the
-layout is identical.
+layout is identical. (Cubieboard 1 has raw NAND flash rather than eMMC, so
+M11 applies to the BBB eMMC only; Cubieboard 1 and Pi 1/2 stay SD-only.)
+
+**Status (2026-12-23): verified on the BeagleBone Black (2026-11-23).**
+Clone + read-back verification, `part.RereadTable` (`BLKRRPART`), `root=`
+rewrite in the target boot file, `wat-migrate.d` staging, and first-boot
+migration (now in pure-Go `internal/boot/migrate.go`, replacing `S01data`)
+are implemented and tested; the BBB booted from eMMC with the SD removed and
+preserved its settings/password.
 
 **Gate in**: M10 (two root slots) — otherwise the install repeats the
 partition work. Hardware: a BBB and one SD card.
@@ -943,6 +987,33 @@ partition work. Hardware: a BBB and one SD card.
 ### Gate out
 
 **v1.3**, or folded into v1.2 if both land together.
+
+---
+
+## M12 — Barebones appliance: binary as PID 1 (D19)
+
+Goal: boot the `wa-transcriber` binary directly as PID 1
+(`init=/usr/bin/wa-transcriber`) on all four boards with no BusyBox, `/bin/sh`,
+`/etc/inittab`, `/etc/init.d/*`, `getty`, `kmod`, `mdev`, `util-linux`,
+`dnsmasq`, `iw`, or `wpa_cli`.
+
+**Decision**: D19 in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+**Status (2026-12-23): merged into `main`; verified on Pi 1 and Cubieboard 1.**
+`internal/boot` (mounts, `/boot`, `hostname`/`leds` from `wat.txt`,
+`reloadRegDB` + `reprobeUnboundUSB`, pure-Go diagnostic console, `/data`
+creation via `internal/part`, `/boot/wat-migrate` eMMC migration, HDMI URL
+banner & QR), `internal/proc` (child tracking and orphan reaper),
+`internal/sntp`, and pure-Go `netmgr` subpackages (`apsrv`, `dhcpc`, `netops`,
+`wpactrl.go`) are all merged into `main` and enforced by `make -C os check`.
+Pi 1 boots PID 1 end to end on hardware (`/data`, Ethernet DHCP, SNTP,
+WhatsApp QR, `wlan0` after `wat-jrv`), and Cubieboard 1 boots on hardware.
+
+### Remaining exit criteria
+
+- **BBB PID 1 boot (`wat-b14.1`)**: flash the barebones `bbb` image, confirm
+  `/proc/1/comm` = `wa-transcriber`, `/boot` ro vfat, `/data` created/mounted
+  by `internal/boot`, web UI reachable, and pairing/diagnostic console working.
 
 ---
 
