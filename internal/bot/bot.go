@@ -29,7 +29,7 @@ const (
 	// ResetConfirmWindow is how long "!reset confirm" is accepted.
 	ResetConfirmWindow = time.Minute
 	// MinPasswordLen for a user-chosen web UI password.
-	MinPasswordLen = 8
+	MinPasswordLen = 4
 
 	// TranscriptionPrefix starts every transcription reply.
 	TranscriptionPrefix = "🎤 "
